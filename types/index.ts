@@ -456,7 +456,7 @@ export interface DashboardStats {
   last_sync_at: Date | null
   pending_batches: number
   failed_batches: number
-  total_applicants: number
-  total_inventors: number
-  total_citations: number
+  total_applicants: number | null
+  total_inventors: number | null
+  total_citations: number | null
 }

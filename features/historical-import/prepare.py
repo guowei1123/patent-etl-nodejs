@@ -149,6 +149,8 @@ def prepare(config, output):
     stage = config.get('stage', 'all')
     before_date = config.get('beforeDate')
     connection = sqlite3.connect(output / "index.sqlite")
+    # This database is a rebuildable source index; keep its hot pages in memory.
+    connection.execute("PRAGMA cache_size=-65536")
     connection.executescript("""DROP TABLE IF EXISTS metadata; DROP TABLE IF EXISTS chosen; DROP TABLE IF EXISTS body;
       CREATE TABLE metadata(pub TEXT PRIMARY KEY, app TEXT, data TEXT, conflict INTEGER DEFAULT 0);
       CREATE INDEX metadata_app ON metadata(app);
@@ -228,11 +230,13 @@ def prepare(config, output):
         selected += 1
     connection.commit()
     progress(f"已选择 {selected} 件本阶段候选专利")
-    engine = duckdb.connect(str(output / "join.duckdb"))
-    engine.execute("CREATE OR REPLACE TABLE selected(pub VARCHAR)")
-    selected_numbers = [(pub,) for (pub,) in connection.execute("SELECT pub FROM chosen")]
-    if selected_numbers:
-        engine.executemany("INSERT INTO selected VALUES (?)", selected_numbers)
+    engine = None
+    if stage in ('text', 'all') and any(config.get(key) for key in ('descriptionPath', 'claimsPath')):
+        engine = duckdb.connect(str(output / "join.duckdb"))
+        engine.execute("CREATE OR REPLACE TABLE selected(pub VARCHAR)")
+        selected_numbers = [pub for (pub,) in connection.execute("SELECT pub FROM chosen")]
+        if selected_numbers:
+            engine.execute("INSERT INTO selected SELECT unnest(?::VARCHAR[])", [selected_numbers])
     for section, source_key, key_name, text_name in (
         ("description", "descriptionPath", "descriptionKey", "descriptionText"),
         ("claims", "claimsPath", "claimsKey", "claimsText"),
@@ -258,10 +262,11 @@ def prepare(config, output):
                     elif not old:
                         connection.execute("INSERT INTO body(pub,section,content) VALUES (?,?,?)", (pub, section, content))
             connection.commit()
-    engine.close()
+    if engine is not None:
+        engine.close()
     if stage in ('images', 'all'):
         progress("正在解压目标版本 PDF 并提取附图")
-    reader = pdf.TextReader(config["ocr"])
+    reader = pdf.TextReader(config["ocr"]) if stage in ('images', 'all') else None
     pdf_args = argparse.Namespace(
         output=str(output / "images"), batch="HISTORY", dpi=300, pages=None,
         max_pages=500, before_year=9999, save_pdf=False, figures=True,

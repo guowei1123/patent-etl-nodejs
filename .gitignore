@@ -50,6 +50,7 @@ docs/*.pdf
 
 # ETL data
 /data/
+/.local-services/
 /test/
 /.venv-pdf/
 __pycache__/

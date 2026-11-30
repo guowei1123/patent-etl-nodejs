@@ -41,12 +41,14 @@ class FinalizeTests(unittest.TestCase):
 
     def test_reads_candidates_directly_from_workbook_rows(self):
         rows = list(module.iter_candidate_rows(io.BytesIO(workbook_xml())))
-        self.assertEqual(rows[0], {'publication_number': 'CN222254999U', 'batch': 'batch-a', 'image_names': ['FT_1.JPG'], 'repair_status': ''})
+        self.assertEqual(rows[0], {'publication_number': 'CN222254999U', 'batch': 'batch-a', 'image_names': ['FT_1.JPG'], 'repair_status': '', 'storage_note': ''})
         self.assertEqual(len(rows), 2)
 
     def test_storage_note_survives_later_status_and_pdf_note_updates(self):
         target = io.BytesIO()
         module.rewrite_sheet(io.BytesIO(workbook_xml()), target, set(), storage_notes={('CN222254999U', 'batch-a')})
+        candidates=list(module.iter_candidate_rows(io.BytesIO(target.getvalue())))
+        self.assertEqual(candidates[0]['storage_note'], '对象存储中附图不存在')
         self.assertIn('对象存储中附图不存在'.encode(), target.getvalue())
         self.assertIn(b'autoFilter ref="A1:G3"', target.getvalue())
         again = io.BytesIO()

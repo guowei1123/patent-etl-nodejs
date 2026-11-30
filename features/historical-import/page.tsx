@@ -4,7 +4,7 @@ import { useState } from 'react'
 import Image from 'next/image'
 import useSWR from 'swr'
 import { toast } from 'sonner'
-import { Archive, LoaderCircle, Play, ScanSearch } from 'lucide-react'
+import { Archive, LoaderCircle, Play, ScanSearch, Square } from 'lucide-react'
 import { AppShell } from '@/components/layout/app-shell'
 import { Header } from '@/components/layout/header'
 import { Button } from '@/components/ui/button'
@@ -85,6 +85,8 @@ function imageRoleLabel(role?: string) {
 const labels = {
   pending: '待处理',
   processing: '处理中',
+  cancelling: '取消中',
+  cancelled: '已取消',
   completed: '已完成',
   failed: '失败',
 }
@@ -136,16 +138,12 @@ export default function HistoricalImportPage() {
     refreshInterval: 3000,
   })
   const jobs = data?.data || []
-  const job = jobs.find((item) => item.id === selected) || jobs[0]
-  const preview = jobs.find(
-    (item) =>
-      item.mode === 'preview' &&
-      item.status === 'completed' &&
-      JSON.stringify(item.config) === JSON.stringify(config),
+  const activeJobs = jobs.filter((item) =>
+    ['pending', 'processing', 'cancelling'].includes(item.status),
   )
-  const active = jobs.some((item) =>
-    ['pending', 'processing'].includes(item.status),
-  )
+  const job =
+    jobs.find((item) => item.id === selected) || activeJobs[0] || jobs[0]
+  const active = activeJobs.length > 0
   async function showImages(publication: string) {
     if (!job) return
     setBusy('images')
@@ -165,7 +163,6 @@ export default function HistoricalImportPage() {
 
   async function act(action: 'inspect' | 'preview' | 'import') {
     if (
-      action !== 'import' &&
       !(
         document.getElementById('history-form') as HTMLFormElement
       ).reportValidity()
@@ -177,11 +174,7 @@ export default function HistoricalImportPage() {
       const response = await fetch('/api/historical-import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          action === 'import'
-            ? { action, previewId: preview?.id }
-            : { action, config },
-        ),
+        body: JSON.stringify({ action, config }),
       })
       const body = await response.json()
       if (!response.ok)
@@ -202,6 +195,47 @@ export default function HistoricalImportPage() {
         caught instanceof Error ? caught.message : '操作失败，请重试'
       setError(message)
       toast.error(message)
+    } finally {
+      setBusy(null)
+    }
+  }
+  async function cancelTask(jobId: string) {
+    setBusy('cancel')
+    try {
+      const response = await fetch('/api/historical-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel', jobId }),
+      })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.error || '取消失败，请重试')
+      await mutate()
+      toast.success(
+        ['cancelled', 'completed', 'failed'].includes(body.data.status)
+          ? '任务已结束'
+          : '已请求取消，已入库数据将保留',
+      )
+    } catch (caught) {
+      toast.error(caught instanceof Error ? caught.message : '取消失败，请重试')
+    } finally {
+      setBusy(null)
+    }
+  }
+  async function resumeTask(jobId: string) {
+    setBusy('resume')
+    try {
+      const response = await fetch('/api/historical-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'resume', jobId }),
+      })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.error || '恢复失败，请刷新后重试')
+      setSelected(body.data.id)
+      await mutate()
+      toast.success('已从保存进度继续导入')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '恢复失败，请重试')
     } finally {
       setBusy(null)
     }
@@ -301,6 +335,37 @@ export default function HistoricalImportPage() {
           <Alert variant="destructive">
             <AlertTitle>需要处理</AlertTitle>
             <AlertDescription>{error || loadError.message}</AlertDescription>
+          </Alert>
+        )}
+        {active && (
+          <Alert>
+            <LoaderCircle aria-hidden="true" />
+            <AlertTitle>有任务正在运行</AlertTitle>
+            <AlertDescription>
+              <p>
+                新建任务前，请等待运行中的任务结束，或查看该任务并取消。已取消的任务不会阻止新建。
+              </p>
+              {activeJobs.map((running) => (
+                <div
+                  key={running.id}
+                  className="flex min-w-0 flex-wrap items-center gap-2"
+                >
+                  <span className="min-w-0 break-words">
+                    {running.mode === 'preview' ? '预览任务' : '导入任务'} ·{' '}
+                    {dateFormat.format(new Date(running.createdAt))} ·{' '}
+                    {labels[running.status]}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setSelected(running.id)}
+                  >
+                    查看运行任务
+                  </Button>
+                </div>
+              ))}
+            </AlertDescription>
           </Alert>
         )}
         <form
@@ -534,15 +599,22 @@ export default function HistoricalImportPage() {
             <Button
               type="button"
               variant="outline"
-              disabled={!!busy || active || !preview || !preview.summary.ready}
+              disabled={!!busy || active}
               onClick={() => act('import')}
             >
-              <Play data-icon="inline-start" />
+              {busy === 'import' ? (
+                <LoaderCircle
+                  data-icon="inline-start"
+                  className="animate-spin motion-reduce:animate-none"
+                />
+              ) : (
+                <Play data-icon="inline-start" />
+              )}
               开始导入
             </Button>
           </div>
           <p className="text-muted-foreground text-sm">
-            修改阶段或配置后需要重新预览。开始导入只写入当前阶段，不清空其他阶段已有内容。
+            可先生成预览检查数据，也可按当前配置直接开始导入。导入时会校验数据，只写入当前阶段，不清空其他阶段已有内容。
           </p>
         </form>
         {inspection && (
@@ -580,7 +652,7 @@ export default function HistoricalImportPage() {
               <EmptyHeader>
                 <EmptyTitle>尚未创建历史导入任务</EmptyTitle>
                 <EmptyDescription>
-                  填写来源路径，检查列名后生成导入预览。
+                  填写来源路径后开始导入，也可先生成预览检查数据。
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -602,8 +674,31 @@ export default function HistoricalImportPage() {
                   <span className="text-muted-foreground text-xs">
                     {dateFormat.format(new Date(job.createdAt))}
                   </span>
+                  {['pending', 'processing', 'cancelling'].includes(
+                    job.status,
+                  ) && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={!!busy || job.status === 'cancelling'}
+                      onClick={() => cancelTask(job.id)}
+                    >
+                      {busy === 'cancel' || job.status === 'cancelling' ? (
+                        <LoaderCircle
+                          data-icon="inline-start"
+                          className="animate-spin motion-reduce:animate-none"
+                        />
+                      ) : (
+                        <Square data-icon="inline-start" />
+                      )}
+                      {job.status === 'cancelling' ? '取消中…' : '取消任务'}
+                    </Button>
+                  )}
                 </div>
-                <p className="text-sm break-words">{job.message}</p>
+                <p className="text-sm break-words" aria-live="polite">
+                  {job.message}
+                </p>
                 <Progress
                   value={
                     job.status === 'completed'
@@ -643,8 +738,19 @@ export default function HistoricalImportPage() {
                 >
                   结果目录：data/historical-import/{job.id}
                 </p>
-                {['completed', 'failed'].includes(job.status) && (
+                {['completed', 'failed', 'cancelled'].includes(job.status) && (
                   <div className="flex flex-wrap gap-2">
+                    {job.resumeAvailable &&
+                      ['failed', 'cancelled'].includes(job.status) && (
+                        <Button
+                          disabled={!!busy || active}
+                          size="sm"
+                          onClick={() => resumeTask(job.id)}
+                        >
+                          <Play data-icon="inline-start" />
+                          继续导入
+                        </Button>
+                      )}
                     <Button asChild variant="outline" size="sm">
                       <a
                         href={`/api/historical-import?id=${job.id}&report=results.jsonl`}

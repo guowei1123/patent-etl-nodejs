@@ -1,6 +1,6 @@
 import type pg from 'pg'
 import { describe, expect, it, vi } from 'vitest'
-import { publishRecord } from '../publish'
+import { publishRecord, refreshHistoryBatchCounts } from '../publish'
 import { configSchema, announcementBatch, type ImportRecord } from '../model'
 
 function record(): ImportRecord {
@@ -62,6 +62,57 @@ function database(failInsert = false, granted = false) {
   }
 }
 describe('历史专利版本发布', () => {
+  it('批量导入不再逐件扫描公告批次，提交后才登记待汇总批次', async () => {
+    const db = database()
+    const batches = new Set<string>()
+    await publishRecord(
+      db.pool,
+      record(),
+      { ...config, stage: 'metadata' },
+      'job',
+      vi.fn(),
+      0,
+      batches,
+    )
+    expect(db.calls.some((c) => c.sql.startsWith('UPDATE sync_batches'))).toBe(
+      false,
+    )
+    expect(db.calls.some((c) => c.sql === 'COMMIT')).toBe(true)
+    expect([...batches]).toContain('CN-PA-TXTS-10-B-20080101')
+  })
+
+  it('回滚的文献不登记待汇总批次', async () => {
+    const db = database(true)
+    const batches = new Set<string>()
+    await expect(
+      publishRecord(
+        db.pool,
+        record(),
+        { ...config, stage: 'metadata' },
+        'job',
+        vi.fn(),
+        0,
+        batches,
+      ),
+    ).rejects.toThrow()
+    expect(batches.size).toBe(0)
+    expect(db.calls.some((c) => c.sql === 'ROLLBACK')).toBe(true)
+  })
+
+  it('多个批次用一次汇总查询，保留 FTP 批次隔离和空批次零计数', async () => {
+    const query = vi.fn()
+    await refreshHistoryBatchCounts({ query } as unknown as pg.Pool, [
+      'batch-a',
+      'batch-b',
+    ])
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('AS MATERIALIZED')
+    expect(query.mock.calls[0][0]).toContain('LEFT JOIN cnipa.patent')
+    expect(query.mock.calls[0][0]).toContain('ftp_folder IS NULL')
+    expect(query.mock.calls[0][1]).toEqual([['batch-a', 'batch-b']])
+    await refreshHistoryBatchCounts({ query } as unknown as pg.Pool, [])
+    expect(query).toHaveBeenCalledTimes(1)
+  })
   it('说明书补入阶段保留既有权利要求和基础字段', async () => {
     const db = database()
     const original = db.query.getMockImplementation()!

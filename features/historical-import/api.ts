@@ -10,6 +10,8 @@ import {
   pythonPath,
   jobRoot,
   validateSources,
+  cancelJob,
+  resumeJob,
 } from './jobs'
 import { readFile } from 'node:fs/promises'
 import { jobDirectory } from './jobs'
@@ -130,8 +132,21 @@ export async function historyPOST(request: NextRequest) {
   try {
     const body = await request.json()
     const action = z
-      .enum(['inspect', 'preview', 'import', 'cleanup'])
+      .enum(['inspect', 'preview', 'import', 'cleanup', 'cancel', 'resume'])
       .parse(body.action)
+    if (action === 'resume')
+      return NextResponse.json(
+        {
+          success: true,
+          data: await resumeJob(z.string().uuid().parse(body.jobId)),
+        },
+        { status: 202 },
+      )
+    if (action === 'cancel')
+      return NextResponse.json({
+        success: true,
+        data: await cancelJob(z.string().uuid().parse(body.jobId)),
+      })
     if (action === 'cleanup') {
       const job = await getJob(z.string().uuid().parse(body.jobId))
       if (
@@ -147,7 +162,8 @@ export async function historyPOST(request: NextRequest) {
         ),
       })
     }
-    if (action === 'import') {
+    // Keep preview-based requests compatible; new clients send current config directly.
+    if (action === 'import' && body.config === undefined) {
       const preview = await getJob(z.string().uuid().parse(body.previewId))
       if (
         preview.mode !== 'preview' ||
@@ -161,6 +177,11 @@ export async function historyPOST(request: NextRequest) {
       )
     }
     const config = configSchema.parse(body.config)
+    if (action === 'import')
+      return NextResponse.json(
+        { success: true, data: await createJob(config, 'import') },
+        { status: 202 },
+      )
     if (action === 'inspect')
       return NextResponse.json({
         success: true,

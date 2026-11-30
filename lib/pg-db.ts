@@ -586,8 +586,8 @@ async function runDatabaseInitialization(): Promise<void> {
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cnipa.image_asset (
-        id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        oss_key         TEXT NOT NULL UNIQUE,
+        id              UUID DEFAULT gen_random_uuid() PRIMARY KEY USING INDEX TABLESPACE pg_default,
+        oss_key         TEXT NOT NULL UNIQUE USING INDEX TABLESPACE pg_default,
         content_hash    TEXT NOT NULL,
         perceptual_hash TEXT,
         content_type    TEXT NOT NULL,
@@ -598,15 +598,15 @@ async function runDatabaseInitialization(): Promise<void> {
       )
     `)
     await client.query(
-      'CREATE INDEX IF NOT EXISTS idx_image_asset_content_hash ON cnipa.image_asset(content_hash)',
+      'CREATE INDEX IF NOT EXISTS idx_image_asset_content_hash ON cnipa.image_asset(content_hash) TABLESPACE pg_default',
     )
     await client.query(
-      'CREATE INDEX IF NOT EXISTS idx_image_asset_perceptual_hash ON cnipa.image_asset(perceptual_hash)',
+      'CREATE INDEX IF NOT EXISTS idx_image_asset_perceptual_hash ON cnipa.image_asset(perceptual_hash) TABLESPACE pg_default',
     )
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS cnipa.patent_image (
-        id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        id           UUID DEFAULT gen_random_uuid() PRIMARY KEY USING INDEX TABLESPACE pg_default,
         patent_id    UUID NOT NULL REFERENCES cnipa.patent(id) ON DELETE CASCADE,
         asset_id     UUID NOT NULL REFERENCES cnipa.image_asset(id) ON DELETE RESTRICT,
         file_name    TEXT NOT NULL,
@@ -673,10 +673,10 @@ async function runDatabaseInitialization(): Promise<void> {
          AND pimg.oss_key = asset.oss_key
     `)
     await client.query(
-      'CREATE INDEX IF NOT EXISTS idx_pimg_patent_id ON cnipa.patent_image(patent_id)',
+      'CREATE INDEX IF NOT EXISTS idx_pimg_patent_id ON cnipa.patent_image(patent_id) TABLESPACE pg_default',
     )
     await client.query(
-      'CREATE INDEX IF NOT EXISTS idx_pimg_asset_id ON cnipa.patent_image(asset_id)',
+      'CREATE INDEX IF NOT EXISTS idx_pimg_asset_id ON cnipa.patent_image(asset_id) TABLESPACE pg_default',
     )
   } finally {
     client.release()
@@ -2164,9 +2164,13 @@ export async function getDashboardStats(): Promise<DashboardStats> {
     const failedCount = await client.query(
       "SELECT COUNT(*) FROM sync_batches WHERE status = 'failed'",
     )
-    const applicantCount = await client.query('SELECT COUNT(*) FROM cnipa.patent_applicant')
-    const inventorCount = await client.query('SELECT COUNT(*) FROM cnipa.patent_inventor')
-    const citationCount = await client.query('SELECT COUNT(*) FROM cnipa.patent_citation')
+    async function optionalCount(table: string): Promise<number | null> {
+      try { return parseInt((await client.query(`SELECT COUNT(*) FROM cnipa.${table}`)).rows[0].count) }
+      catch(error) { if((error as {code?:string}).code==='58P01') return null; throw error }
+    }
+    const applicantCount = await optionalCount('patent_applicant')
+    const inventorCount = await optionalCount('patent_inventor')
+    const citationCount = await optionalCount('patent_citation')
 
     return {
       total_batches: parseInt(batchCount.rows[0].count),
@@ -2177,9 +2181,9 @@ export async function getDashboardStats(): Promise<DashboardStats> {
       last_sync_at: lastSync.rows[0]?.completed_at || null,
       pending_batches: parseInt(pendingCount.rows[0].count),
       failed_batches: parseInt(failedCount.rows[0].count),
-      total_applicants: parseInt(applicantCount.rows[0].count),
-      total_inventors: parseInt(inventorCount.rows[0].count),
-      total_citations: parseInt(citationCount.rows[0].count),
+      total_applicants: applicantCount,
+      total_inventors: inventorCount,
+      total_citations: citationCount,
     }
   } finally {
     client.release()

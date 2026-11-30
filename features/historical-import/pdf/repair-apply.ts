@@ -47,9 +47,9 @@ async function main() {
   const updatedNumbers = new Set<string>()
   if (args.includes('--cleanup-only') && chosen) cleanupNumbers.add(chosen)
   if (commit) await pool.query(`CREATE TABLE IF NOT EXISTS cnipa.pdf_image_repair_backup (
-    id bigserial PRIMARY KEY, patent_id uuid NOT NULL, publication_number text NOT NULL,
+    id bigserial PRIMARY KEY USING INDEX TABLESPACE pg_default, patent_id uuid NOT NULL, publication_number text NOT NULL,
     pdf_hash text NOT NULL, original_images jsonb NOT NULL, new_image_ids uuid[] NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(patent_id,pdf_hash))`)
+    created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(patent_id,pdf_hash) USING INDEX TABLESPACE pg_default)`)
   const backupExists = Boolean((await pool.query<{name: string | null}>("SELECT to_regclass('cnipa.pdf_image_repair_backup')::text AS name")).rows[0].name)
   const completed = new Set<string>()
   if (backupExists && records.length) {

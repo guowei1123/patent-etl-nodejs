@@ -63,7 +63,19 @@ import { patentImageExists } from '@/lib/oss-client'
 import { drawingFailureDetail, startContinuousPipeline, stopTask } from './service'
 
 describe('持续下载流水线',()=>{
-  it('旧附图不存在时不下载、不提取、不替换并同步 Excel 存储备注，恢复后可重试',async()=>{
+  it('Excel已有存储缺失备注时即使勾选重试也不重复检查或下载',async()=>{
+    state.files.clear();state.events=[];const original=state.items
+    state.items=[Object.assign({},original[0],{storage_note:'对象存储中附图不存在'})]
+    vi.mocked(patentImageExists).mockClear()
+    try {
+      const task=startContinuousPipeline({concurrency:1,delay:0,proxy:'',retry:true})
+      await vi.waitFor(()=>expect(task.status).toBe('completed'))
+      expect(task.completed).toBe(0)
+      expect(vi.mocked(patentImageExists)).not.toHaveBeenCalled()
+      expect(state.events).toEqual([])
+    } finally {state.items=original;state.files.clear();state.events=[]}
+  })
+  it('旧附图缺失时同步备注，默认不重复处理，仅显式重试未带备注的记录',async()=>{
     state.files.clear();state.events=[];state.missing=true
     const original=state.items
     state.items=[original[0]]
@@ -81,7 +93,11 @@ describe('持续下载流水线',()=>{
       state.missing=false;state.events=[]
       const resumed=startContinuousPipeline({concurrency:1,delay:0,proxy:'',retry:false})
       await vi.waitFor(()=>expect(resumed.status).toBe('completed'))
-      expect(resumed.completed).toBe(1)
+      expect(resumed.completed).toBe(0)
+      expect(state.events).not.toContain('download:CN1234567B')
+      const retried=startContinuousPipeline({concurrency:1,delay:0,proxy:'',retry:true})
+      await vi.waitFor(()=>expect(retried.status).toBe('completed'))
+      expect(retried.completed).toBe(1)
       expect(state.events).toContain('download:CN1234567B')
     } finally {state.items=original;state.missing=false;state.files.clear();state.events=[]}
   })

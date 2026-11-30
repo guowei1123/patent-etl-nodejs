@@ -96,7 +96,13 @@ export interface JobSummary {
 export interface HistoryJob {
   id: string
   mode: 'preview' | 'import'
-  status: 'pending' | 'processing' | 'completed' | 'failed'
+  status:
+    | 'pending'
+    | 'processing'
+    | 'cancelling'
+    | 'cancelled'
+    | 'completed'
+    | 'failed'
   createdAt: string
   updatedAt: string
   message: string
@@ -105,6 +111,9 @@ export interface HistoryJob {
   summary: JobSummary
   sample: ImportRecord[]
   pid?: number
+  cancellationSupported?: boolean
+  internalValidation?: boolean
+  resumeAvailable?: boolean
 }
 export const emptySummary = (): JobSummary => ({
   total: 0,

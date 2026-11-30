@@ -3,6 +3,7 @@ import importlib.util
 import json
 import re
 import unittest
+from unittest.mock import patch
 import zipfile
 import tarfile
 from pathlib import Path
@@ -82,7 +83,9 @@ class HistoryPrepareTests(unittest.TestCase):
             ['CN1577321B', '200410058724.8', '授权版', '2008-01-01', '', ''],
         ], [])
         config.update(stage='metadata', descriptionPath='', claimsPath='', pdfPath='')
-        prepare.prepare(config, output)
+        with patch.object(prepare.duckdb, 'connect', side_effect=AssertionError('metadata must not build a body join')), \
+             patch.object(prepare.pdf, 'TextReader', side_effect=AssertionError('metadata must not initialize OCR')):
+            prepare.prepare(config, output)
         record = json.loads((output / 'records.jsonl').read_text(encoding='utf-8'))
         self.assertEqual(record['status'], 'ready')
         self.assertEqual(record['description'], '')

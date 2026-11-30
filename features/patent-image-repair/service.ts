@@ -459,7 +459,7 @@ export async function runCombinedSms(numbers:string[], hooks:{stopped:()=>boolea
   }
 }
 
-type PipelineItem = {publication_number:string;batch:string;image_names:string[];repair_status?:string}
+type PipelineItem = {publication_number:string;batch:string;image_names:string[];repair_status?:string;storage_note?:string}
 const isSmsOnlyCandidate=(item:PipelineItem)=>item.image_names.length>0 && item.image_names.every(name=>/^SMS_[1-9]\d*\.JPG$/i.test(name.trim()))
 type PipelineRecord = {publication_number:string;batch:string;status:string;error?:string;error_code?:string;pdf?:string;pdf_hash?:string;manifest?:string;repair_revision?:number}
 type ExcelAction={id:string;kind:'mark'|'pdf-note'|'storage-note';number:string;batch:string;note?:string|null}
@@ -577,6 +577,10 @@ export function startContinuousPipeline(input:{delay:number;proxy:string;retry:b
           if(task.stopping || rateLimited || serviceUnavailable) break
           if(!numberPattern.test(item.publication_number)||typeof item.batch!=='string'||!Array.isArray(item.image_names)||/B\d?$/.test(item.publication_number)!==grant || seen.has(item.publication_number)) continue
           const previous=past.get(`${item.batch}\0${item.publication_number}`),status=previous?.status
+          if(item.storage_note==='对象存储中附图不存在' || (status==='storage_missing' && !input.retry)) {
+            if(!ambiguous.has(item.publication_number)) seen.add(item.publication_number)
+            continue
+          }
           const smsOnly=isSmsOnlyCandidate(item)
           const legacySmsFailure=smsOnly && status==='failed' && !!previous?.error?.includes('附图不全属于重名候选')
           if(status==='completed' || (!smsOnly && item.repair_status==='说明书附图已更新') || (status==='failed' && !input.retry && !legacySmsFailure) || (!status && !input.retry && history.get(`${item.batch}\0${item.publication_number}`)?.status==='failed')) {

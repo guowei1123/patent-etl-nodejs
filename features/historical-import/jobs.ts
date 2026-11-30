@@ -7,12 +7,17 @@ import {
   writeFile,
   realpath,
   stat,
+  access,
+  rm,
 } from 'node:fs/promises'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { HistoryJob, ImportConfig, SavedImportConfig } from './model.ts'
 import { emptySummary } from './model.ts'
+import { cancellationRequested, stopLegacyWorker } from './cancellation.ts'
+import { cleanupIntermediates } from './intermediate-cleanup.ts'
+import { hasPrepared } from './resume-checkpoint.ts'
 
 export const jobRoot = path.resolve('data/historical-import')
 export const pythonPath = () =>
@@ -45,9 +50,43 @@ export async function saveJob(job: HistoryJob) {
   }
 }
 export async function getJob(id: string): Promise<HistoryJob> {
-  return JSON.parse(
+  const job: HistoryJob = JSON.parse(
     await readFile(path.join(jobDirectory(id), 'state.json'), 'utf8'),
   )
+  job.resumeAvailable =
+    job.mode === 'import' && (await hasPrepared(jobDirectory(id), job.config))
+  if (
+    ['pending', 'processing', 'cancelling'].includes(job.status) &&
+    (await cancellationRequested(jobDirectory(id)))
+  ) {
+    job.status = 'cancelling'
+    job.message = '正在取消，等待当前操作结束；已入库数据保留。'
+  }
+  return job
+}
+export async function cancelJob(id: string) {
+  const job = await getJob(id)
+  if (!['pending', 'processing', 'cancelling'].includes(job.status)) return job
+  if (!job.cancellationSupported) {
+    if (!job.pid) throw new Error('旧版任务缺少进程信息，请刷新页面核对状态')
+    await stopLegacyWorker(id, job.pid)
+    const stopped = await getJob(id)
+    if (['completed', 'failed', 'cancelled'].includes(stopped.status))
+      return stopped
+    stopped.status = 'cancelled'
+    stopped.message =
+      '任务已取消，已提交的入库数据保留。重新创建任务时会跳过内容一致的已入库记录。'
+    delete stopped.pid
+    await saveJob(stopped)
+    await cleanupIntermediates(jobDirectory(id), stopped.status).catch(() => {})
+    return stopped
+  }
+  await writeFile(
+    path.join(jobDirectory(id), 'cancel.json'),
+    JSON.stringify({ requestedAt: new Date().toISOString() }),
+    'utf8',
+  )
+  return getJob(id)
 }
 export async function listJobs() {
   await mkdir(jobRoot, { recursive: true })
@@ -57,17 +96,36 @@ export async function listJobs() {
     if (!entry.isDirectory() || !/^[a-f0-9-]{36}$/.test(entry.name)) continue
     try {
       const job = await getJob(entry.name)
-      if (job.pid && ['pending', 'processing'].includes(job.status)) {
+      if (job.internalValidation) continue
+      if (
+        job.pid &&
+        ['pending', 'processing', 'cancelling'].includes(job.status)
+      ) {
         try {
           process.kill(job.pid, 0)
-        } catch {
-          job.status = 'failed'
-          job.message =
-            '后台进程已结束，请重新创建任务；已入库记录可在重试时复用。'
+        } catch (error) {
+          // A permission boundary does not mean the worker has exited.
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+            jobs.push(job)
+            continue
+          }
+          const cancelled = job.status === 'cancelling'
+          job.status = cancelled ? 'cancelled' : 'failed'
+          job.message = cancelled
+            ? '任务已取消，已入库数据保留。'
+            : '后台进程已结束，请重新创建任务；已入库记录可在重试时复用。'
           await saveJob(job)
+          if (!cancelled && job.resumeAvailable) {
+            jobs.push(await resumeJob(job.id))
+            continue
+          }
         }
       }
       jobs.push(job)
+      if (['completed', 'failed', 'cancelled'].includes(job.status))
+        await cleanupIntermediates(jobDirectory(job.id), job.status).catch(
+          () => {},
+        )
     } catch {
       /* An incomplete state file never prevents listing other jobs. */
     }
@@ -114,7 +172,8 @@ export async function validateSources(config: ImportConfig) {
       )
         throw new Error('数据来源超出允许目录')
     }
-    const relativeOutput = path.relative(resolved, jobRoot)
+    const physicalJobRoot = await realpath(jobRoot).catch(() => jobRoot)
+    const relativeOutput = path.relative(resolved, physicalJobRoot)
     if (
       !relativeOutput ||
       (!relativeOutput.startsWith('..') && !path.isAbsolute(relativeOutput))
@@ -135,6 +194,12 @@ export async function createJob(
   config: SavedImportConfig,
   mode: HistoryJob['mode'],
 ) {
+  try {
+    await access(path.resolve('data/historical-import-migration.lock'))
+    throw new Error('历史任务目录正在迁移，请稍后创建任务')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
   await validateSources(config)
   const timestamp = new Date().toISOString()
   const job: HistoryJob = {
@@ -147,6 +212,7 @@ export async function createJob(
     config,
     summary: emptySummary(),
     processed: 0,
+    cancellationSupported: true,
     sample: [],
   }
   await saveJob(job)
@@ -155,6 +221,10 @@ export async function createJob(
     JSON.stringify(config),
     'utf8',
   )
+  return launchJob(job)
+}
+
+async function launchJob(job: HistoryJob) {
   const child = spawn(
     process.execPath,
     [
@@ -178,4 +248,38 @@ export async function createJob(
   child.unref()
   // The worker owns subsequent state updates; do not overwrite its progress here.
   return job
+}
+
+export async function resumeJob(id: string) {
+  const directory = jobDirectory(id)
+  const lock = path.join(directory, 'resume.lock')
+  await writeFile(lock, 'resuming', { flag: 'wx' })
+  try {
+    const job = await getJob(id)
+    if (!['failed', 'cancelled'].includes(job.status))
+      throw new Error('任务尚未结束，不能重复恢复')
+    if (!job.resumeAvailable)
+      throw new Error('没有完整预处理检查点，请重新创建任务')
+    await rm(path.join(directory, 'cancel.json'), { force: true })
+    const results = await readFile(
+      path.join(directory, 'results.jsonl'),
+      'utf8',
+    ).catch((error) => {
+      if (error.code !== 'ENOENT') throw error
+      return ''
+    })
+    await writeFile(
+      path.join(directory, 'results.jsonl'),
+      results.split('\n').slice(0, job.processed).filter(Boolean).join('\n') +
+        (job.processed ? '\n' : ''),
+      'utf8',
+    )
+    job.status = 'pending'
+    job.message = `正在从第 ${job.processed + 1} 件文献继续，无需重新检查基础信息…`
+    delete job.pid
+    await saveJob(job)
+    return await launchJob(job)
+  } finally {
+    await rm(lock, { force: true })
+  }
 }

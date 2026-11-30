@@ -63,6 +63,22 @@ describe('getDashboardStats query lifecycle', () => {
     expect(client.query).toHaveBeenCalledTimes(1)
     expect(client.release).toHaveBeenCalledTimes(1)
   })
+
+  it('preserves core statistics when the citation tablespace is unavailable', async () => {
+    const results = [{count:'538'},{total:'100',invention:'60',utility_model:'40'},{count:'2'},{completed_at:null},{count:'1'},{count:'0'},{count:'8'},{count:'9'}]
+    let calls=0
+    const client=createClient(()=>{
+      if(++calls===9)throw Object.assign(new Error('missing file'),{code:'58P01'})
+      return {rows:[results.shift()]}
+    })
+    pgMock.connect.mockResolvedValue(client)
+    const {getDashboardStats}=await import('../pg-db')
+    const stats=await getDashboardStats()
+    expect(stats.total_batches).toBe(538)
+    expect(stats.total_patents).toBe(100)
+    expect(stats.total_citations).toBeNull()
+    expect(client.release).toHaveBeenCalledTimes(1)
+  })
 })
 
 const pgMock = vi.hoisted(() => ({

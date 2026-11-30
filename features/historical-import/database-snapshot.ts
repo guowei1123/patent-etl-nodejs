@@ -11,6 +11,7 @@ export async function snapshotRequested(
   pool: pg.Pool,
   directory: string,
   config: ImportConfig,
+  checkCancelled: () => Promise<void> = async () => {},
 ) {
   if (!['text', 'images'].includes(config.stage))
     throw new Error('本阶段不需要公开号匹配')
@@ -24,6 +25,7 @@ export async function snapshotRequested(
   })
   let chunk: string[] = []
   async function flush() {
+    await checkCancelled()
     if (!chunk.length) return
     const result = await pool.query<ImportRecord & { id: string }>(
       `SELECT p.id,
@@ -93,6 +95,7 @@ export async function snapshotRequested(
     chunk = []
   }
   for await (const line of requested) {
+    await checkCancelled()
     chunk.push(JSON.parse(line))
     if (chunk.length >= 250) await flush()
   }

@@ -24,9 +24,12 @@ if ($WatchParent -gt 0) {
 }
 
 function Get-ConfigValue([string]$Text, [string]$Key) {
-    $match = [regex]::Match($Text, '(?m)^\s*' + [regex]::Escape($Key) + '=([^\r\n]*)')
-    if ($match.Success) { return $match.Groups[1].Value.Trim().Trim('"').Trim("'") }
-    return ''
+    $entries = [regex]::Matches($Text, '(?m)^' + [regex]::Escape($Key) + '=([^\r\n]*)')
+    if ($entries.Count -eq 0) { return '' }
+    $value = $entries[$entries.Count - 1].Groups[1].Value.Trim()
+    if ($value.StartsWith('"') -and $value.EndsWith('"')) { return $value.Substring(1, $value.Length - 2).Replace('\$', '$') }
+    if ($value.StartsWith("'") -and $value.EndsWith("'")) { return $value.Substring(1, $value.Length - 2) }
+    return ($value -split '#', 2)[0].TrimEnd()
 }
 function Test-LocalPort([int]$Port) {
     $client = New-Object Net.Sockets.TcpClient
@@ -37,12 +40,37 @@ function Test-LocalPort([int]$Port) {
         return $true
     } catch { return $false } finally { $client.Close() }
 }
+function Find-PostgresServiceForPort([int]$Port, [object[]]$Services) {
+    $owners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
+    $matchedServices = @{}
+    foreach ($ownerId in $owners) {
+        $processId = [uint32]$ownerId
+        $visited = New-Object 'Collections.Generic.HashSet[uint32]'
+        while ($processId -gt 0 -and $visited.Add($processId)) {
+            $matches = @($Services | Where-Object { $_.ProcessId -gt 0 -and $_.ProcessId -eq $processId })
+            if ($matches.Count -gt 0) {
+                foreach ($service in $matches) { $matchedServices[$service.Name] = $service }
+                break
+            }
+            $process = Get-CimInstance Win32_Process -Filter "ProcessId=$processId" -ErrorAction SilentlyContinue
+            if (-not $process) { break }
+            $processId = [uint32]$process.ParentProcessId
+        }
+    }
+    if ($matchedServices.Count -eq 1) { return @($matchedServices.Values)[0].Name }
+    return ''
+}
 
 try {
     if (-not $ProjectPath) {
-        $installed = Join-Path $PSScriptRoot 'patent-etl-nodejs'
-        $parent = Split-Path -Parent $PSScriptRoot
-        if (Test-Path -LiteralPath (Join-Path $installed 'package.json')) { $ProjectPath = $installed }
+        $launcherDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
+        $projectLocationFile = Join-Path $launcherDirectory 'project-location.txt'
+        $installed = Join-Path $launcherDirectory 'patent-etl-nodejs'
+        $parent = Split-Path -Parent $launcherDirectory
+        $savedProject = ''
+        if (Test-Path -LiteralPath $projectLocationFile) { $savedProject = (Get-Content -LiteralPath $projectLocationFile -Raw -Encoding UTF8).Trim() }
+        if ($savedProject -and (Test-Path -LiteralPath (Join-Path $savedProject 'package.json'))) { $ProjectPath = $savedProject }
+        elseif (Test-Path -LiteralPath (Join-Path $installed 'package.json')) { $ProjectPath = $installed }
         elseif (Test-Path -LiteralPath (Join-Path $parent 'package.json')) { $ProjectPath = $parent }
         else { throw '找不到项目。请将启动文件与一键安装文件放在同一文件夹，先运行一键安装。' }
     }
@@ -64,21 +92,26 @@ try {
     $pgService = ''
     $localPostgres = ($pgHost -eq '127.0.0.1' -or $pgHost -eq 'localhost') -and -not (Get-ConfigValue $config 'DATABASE_URL')
     if ($localPostgres) {
-        $services = @(Get-CimInstance Win32_Service -Filter "Name LIKE 'postgresql%'" -ErrorAction Stop)
+        $services = @(Get-CimInstance Win32_Service -Filter "Name LIKE 'postgresql%'" -ErrorAction SilentlyContinue)
         if (Test-LocalPort $pgPort) {
-            $owners = @(Get-NetTCPConnection -LocalPort $pgPort -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique)
-            $services = @($services | Where-Object { $_.ProcessId -and $owners -contains $_.ProcessId })
+            $pgService = Find-PostgresServiceForPort $pgPort $services
+            Write-Host "数据库端口 $pgPort 已监听，继续验证数据库账号和连接。"
+        } else {
+            if ($services.Count -ne 1) { throw "数据库端口 $pgPort 尚未监听。请在 Windows 服务中启动配置对应的 PostgreSQL 实例后重试。" }
+            $pgService = $services[0].Name
         }
-        if ($services.Count -ne 1) { throw "无法唯一确定端口 $pgPort 对应的 PostgreSQL 服务，请检查服务和端口。" }
-        $pgService = $services[0].Name
     }
 
     $storage = Get-ConfigValue $config 'OBJECT_STORAGE_TYPE'
     $endpoint = Get-ConfigValue $config 'MINIO_ENDPOINT'
     $minioExe = ''
     if ($storage -eq 'minio' -and $endpoint -match '^http://(localhost|127\.0\.0\.1):9000/?$') {
-        $minioExe = Join-Path $target 'data\local-services\minio.exe'
-        $minioData = Join-Path $target 'data\local-services\minio-data'
+        $serviceDirectory = Join-Path $target '.local-services'
+        if (-not (Test-Path -LiteralPath (Join-Path $serviceDirectory 'minio.exe'))) {
+            $serviceDirectory = Join-Path $target 'data\local-services'
+        }
+        $minioExe = Join-Path $serviceDirectory 'minio.exe'
+        $minioData = Join-Path $serviceDirectory 'minio-data'
         if (-not (Test-Path -LiteralPath $minioExe) -or -not (Test-Path -LiteralPath $minioData)) { throw '找不到本地 MinIO 程序或数据目录，请先完成一键安装。' }
         $listener = Get-NetTCPConnection -LocalPort 9000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($listener) {

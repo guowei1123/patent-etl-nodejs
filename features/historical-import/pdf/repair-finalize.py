@@ -46,7 +46,8 @@ def iter_candidate_rows(source):
             if number and batch:
                 yield {'publication_number': number, 'batch': batch,
                        'image_names': [name.strip() for name in re.split(r'[,，、]', values.get('D', '')) if name.strip()],
-                       'repair_status': values.get('E', '').strip()}
+                       'repair_status': values.get('E', '').strip(),
+                       'storage_note': values.get('G', '').strip()}
         row.clear()
     if not header:
         raise ValueError('候选表为空')

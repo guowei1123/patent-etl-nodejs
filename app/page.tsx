@@ -21,14 +21,24 @@ import {
 import Link from 'next/link'
 import type { DashboardStats, SyncBatch, PaginatedResponse } from '@/types'
 
-const fetcher = (url: string) => fetch(url).then((res) => res.json())
+const fetcher = async (url: string) => {
+  const response = await fetch(url)
+  const body = await response.json()
+  if (!response.ok || !body.success)
+    throw new Error(body.error || '查询失败，请刷新或检查数据库状态')
+  return body
+}
 const hasRunningBatch = (batches: SyncBatch[]) =>
   batches.some((b) =>
     ['downloading', 'processing', 'importing'].includes(b.status),
   )
 const pipelineSteps = [
   { label: '选择 FTP 批次', description: '断点下载数据包', icon: Server },
-  { label: '校验 ZIP 文件', description: '检查缺包和损坏文件', icon: FileArchive },
+  {
+    label: '校验 ZIP 文件',
+    description: '检查缺包和损坏文件',
+    icon: FileArchive,
+  },
   { label: '解析 XML 档案', description: '提取专利结构化字段', icon: FileJson },
   { label: '写入数据库', description: '生成检索索引', icon: Database },
 ]
@@ -46,11 +56,16 @@ export default function DashboardPage() {
       oss_configured: boolean
     }
     error?: string
+    warning?: string
   }>('/api/stats', fetcher, {
     refreshInterval: 5000,
   })
 
-  const { data: batchesData, mutate: mutateBatches } = useSWR<{
+  const {
+    data: batchesData,
+    error: batchesError,
+    mutate: mutateBatches,
+  } = useSWR<{
     success: boolean
     data: PaginatedResponse<SyncBatch>
   }>('/api/batches?limit=5', fetcher, {
@@ -63,12 +78,14 @@ export default function DashboardPage() {
     mutateBatches()
   }
 
-  const stats = statsData?.data
+  const stats = !statsError && statsData?.success ? statsData.data : undefined
   const batches = batchesData?.data?.items || []
   const isLoading = !statsData && !statsError
   const showSetupWarning =
     stats &&
-    (!stats.database_connected || !stats.ftp_configured || !stats.oss_configured)
+    (!stats.database_connected ||
+      !stats.ftp_configured ||
+      !stats.oss_configured)
 
   return (
     <AppShell>
@@ -93,7 +110,7 @@ export default function DashboardPage() {
                 key={step.label}
                 className="border-border/70 relative flex items-center gap-3 border-b p-4 last:border-b-0 md:border-r md:border-b-0 md:last:border-r-0"
               >
-                <div className="bg-primary/12 text-primary flex size-10 shrink-0 items-center justify-center rounded-lg border border-primary/20">
+                <div className="bg-primary/12 text-primary border-primary/20 flex size-10 shrink-0 items-center justify-center rounded-lg border">
                   <step.icon className="size-5" aria-hidden="true" />
                 </div>
                 <div className="min-w-0">
@@ -120,7 +137,10 @@ export default function DashboardPage() {
           <Card className="border-warning/50 bg-warning/5">
             <CardContent className="flex items-center gap-4 py-4">
               <div className="bg-warning/20 flex size-10 items-center justify-center rounded-lg">
-                <AlertCircle className="text-warning size-5" aria-hidden="true" />
+                <AlertCircle
+                  className="text-warning size-5"
+                  aria-hidden="true"
+                />
               </div>
               <div className="flex-1">
                 <p className="text-foreground text-sm font-medium">
@@ -143,6 +163,11 @@ export default function DashboardPage() {
           </Card>
         )}
 
+        {statsData?.warning && !statsError && (
+          <p role="status" className="text-warning text-sm">
+            {statsData.warning}
+          </p>
+        )}
         {/* Stats Cards */}
         {isLoading ? (
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
@@ -159,11 +184,16 @@ export default function DashboardPage() {
         ) : (
           <Card className="border-destructive/50">
             <CardContent className="flex items-center gap-4 py-6">
-              <Database className="text-destructive size-8" aria-hidden="true" />
+              <Database
+                className="text-destructive size-8"
+                aria-hidden="true"
+              />
               <div>
                 <p className="text-foreground font-medium">无法加载统计数据</p>
                 <p className="text-muted-foreground text-sm">
-                  {statsData?.error || '请检查数据库连接'}
+                  {statsError?.message ||
+                    statsData?.error ||
+                    '请检查数据库连接'}
                 </p>
               </div>
             </CardContent>
@@ -172,7 +202,18 @@ export default function DashboardPage() {
 
         {/* Recent Batches */}
         <div className="grid gap-6 lg:grid-cols-2">
-          <BatchList batches={batches} />
+          {batchesError ? (
+            <Card role="alert">
+              <CardHeader>
+                <CardTitle>批次列表暂时无法读取</CardTitle>
+              </CardHeader>
+              <CardContent>
+                查询失败，不能据此判断批次为空。请恢复数据库存储后刷新。
+              </CardContent>
+            </Card>
+          ) : (
+            <BatchList batches={batches} />
+          )}
 
           {/* Quick Actions */}
           <Card className="bg-card border-border">

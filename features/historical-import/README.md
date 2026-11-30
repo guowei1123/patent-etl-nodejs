@@ -4,6 +4,12 @@
 
 ## 使用
 
+基础信息预处理完成后保存 `prepared.json` 检查点；候选数据与配置、大小和修改时间一致时，可复用候选文件跳过来源检查。失败或取消后保留候选文件用于「继续导入」，只在任务完成后清理；这部分恢复文件会暂时占用 E 盘。继续导入使用原任务和配置，重放未保存进度的少量记录时通过内容指纹跳过已提交数据。项目重启后读取任务列表时，若检测到原导入进程已退出且检查点完整，会自动继续。尚未完成预处理或旧任务没有检查点时仍需重新检查来源。
+
+历史任务实际存储在 `E:\patent-work\historical-import`。项目内的 `data/historical-import` 通过 Windows 目录联接访问该位置，旧任务路径仍兼容，后续预览、导入和验证文件也写入 E 盘。数据库数据表存储位置不受影响。
+
+任务完成、失败或取消后自动清理 SQLite/DuckDB 暂存数据库和解包 PDF 缓存；失败或取消时保留候选记录供恢复，完成后清理候选记录。保留 `config.json`、`state.json`、校验与错误报告以及附图清单和图片。强制中断后遗留的中间文件会在后续读取任务列表时重试清理，`intermediate-cleanup-状态.json` 记录清理完成时间。「继续导入」复用原任务快照；新建任务会重新读取原始来源文件。
+
 1. 在项目根目录安装 Python 依赖：
 
    ```powershell
@@ -30,7 +36,7 @@
 - 按公开／公告日期生成批次，日期使用 `YYYYMMDD`：发明授权为 `CN-PA-TXTS-10-B-YYYYMMDD`，发明申请为 `CN-PA-TXTS-10-A-YYYYMMDD`，实用新型为 `CN-PA-TXTS-20-U-YYYYMMDD`。C 类文献归入 B 批次，历史实用新型 Y 类文献归入 U 批次，但原始公开号及种类码不变。批次与来源文件、导入任务 UUID 分开记录。
 - 公告日期未知时，`cnipa.patent.batch_id` 与 `history_import_source.announcement_batch` 保持 NULL，不创建虚构日期批次。后续基础信息补齐日期时自动创建或复用正式批次，并更新历史记录的批次归属；已有 FTP 记录保留原批次。首次正式导入自动兼容旧表的批次非空约束。日期未知时不能据公开号推断年份，用户应确保来源属于要处理的历史范围。
 - 历史批次与 FTP 批次名称相同，因此按数据库来源检查保护：无 FTP 路径的批次、包含历史导入来源的混合批次禁止执行 FTP 操作，也禁止通过普通批次删除接口删除；已有 FTP 批次的运行状态不被历史导入改写。旧 `HIST-` 批次仍保留保护，本次修改不自动迁移数据库已有数据。
-- 附图阶段先把选中的 PDF 从压缩包解压到任务的 `unpacked/`，再提取图片。仅解压本次候选版本，保留包路径和成员名；拒绝路径穿越和 ZIP 符号链接，不修改原包。解压缓存保留用于复核，不自动删除。
+- 附图阶段先把选中的 PDF 从压缩包解压到任务的 `unpacked/`，再提取图片。仅解压本次候选版本，保留包路径和成员名；拒绝路径穿越和 ZIP 符号链接，不修改原包。任务结束后自动清理解包缓存，提取结果保留。
 - 图片对象为 `patents/history/{公告批次}/{公开号}/{PDF哈希}/{公开号}_drawing_001.png` 或 `_abstract_001.png`。日期未知时对象暂存在 `patents/history/PENDING/...`；补齐批次只更新数据库归属，保留已有对象键和图片资产，不重新上传或复制。优先提取独立图片区域，并保留原 PDF 页码及区域坐标；说明书附图分离不确定时保留页内主体区域。摘要图定位采用独立摘要附图页或首页下部图片区域，复杂扫描件须通过预览检查。
 - 摘要图与说明书图复用 `lib/patent-image-matcher.ts` 的 SHA 与结构匹配算法。命中时对象存储只上传一张图、`image_asset` 只有一个资源，两条 `patent_image` 用途关联分别记录摘要和说明书图、匹配方法和旋转角度。相同 SHA 的已有资源可复用。没有可靠匹配时保留两图。任务本地提取候选仍保留供复核。
 - 授权替换后的无引用图片进入清理队列。页面展示具体对象清单后可执行清理，服务端再次检查引用。每次最多 100 个对象，可重复操作。失败事务产生的其他孤立上传对象暂不自动扫描清理。
@@ -94,3 +100,19 @@ pnpm exec eslint features/historical-import app/historical-import app/api/histor
 ```
 
 Python 集成测试生成的合成来源和结果保存在 `data/historical-import/validation/`，可用于预览验证，不应正式导入业务库。PDF 单独补录命令见 [pdf/README.md](pdf/README.md)。
+
+### 基础信息批量入库
+
+`metadata` 阶段每批最多 500 条，以 `COPY FROM STDIN` 直接流入 PostgreSQL 临时表，再批量合并主表、申请人、发明人、IPC、来源和阶段指纹；无需手动转换 CSV，不生成 CSV 中间文件。临时表在事务结束后自动释放。Excel 清洗和可恢复的 `records.jsonl` 流程保持不变。
+
+每批提交后推进进度。批量失败先回滚，再按顺序拆分隔离；同号冲突和可能触发授权完整性清理的记录回退原有逐条事务。取消在批次边界检查；提交后尚未保存进度的记录在恢复时按指纹跳过。已启动的 worker 不会热更新，需要结束后恢复同一任务或下次启动时使用新代码。
+
+真实 COPY 集成测试仅在显式开启时创建 `patent_batch_test_*` 隔离数据库，结束后移除；数据库账号需要建库权限，不写业务表：
+
+```powershell
+$env:HISTORY_BATCH_TEST = '1'
+node --env-file=.env node_modules/vitest/vitest.mjs run features/historical-import/__tests__/metadata-batch.test.ts
+Remove-Item Env:HISTORY_BATCH_TEST
+```
+
+小样本耗时结果保存在 `outputs/metadata-copy-benchmark.json`，仅比较数据库阶段，不代表大库、Excel 读取或磁盘压力下的端到端速度。

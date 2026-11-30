@@ -15,6 +15,7 @@ import {
 import type { putPatentImage } from '../../lib/oss-client.ts'
 import { publishImages } from './images.ts'
 import { applicationKey, applicationSql } from './identity.ts'
+import { writeMetadataRelations } from './metadata-relations.ts'
 export { applicationSql } from './identity.ts'
 
 function optionalApplication(value?: string | null) {
@@ -64,14 +65,20 @@ export async function setupHistorySchema(pool: pg.Pool) {
     await client.query('COMMIT')
     // Existing FTP tables can contain millions of rows; build without blocking their writes.
     for (const [name, definition] of [
-      ['idx_history_application_core', `((${applicationSql})) WHERE kind ~ '^[ABC]'`],
+      [
+        'idx_history_application_core',
+        `((${applicationSql})) WHERE kind ~ '^[ABC]'`,
+      ],
       ['idx_patent_batch_id', '(batch_id)'],
     ]) {
       const index = await client.query<{
         indisvalid: boolean
-      }>(`SELECT i.indisvalid FROM pg_index i
+      }>(
+        `SELECT i.indisvalid FROM pg_index i
         JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace
-        WHERE n.nspname='cnipa' AND c.relname=$1`, [name])
+        WHERE n.nspname='cnipa' AND c.relname=$1`,
+        [name],
+      )
       if (index.rows[0] && !index.rows[0].indisvalid)
         await client.query(`DROP INDEX CONCURRENTLY IF EXISTS cnipa.${name}`)
       await client.query(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name}
@@ -98,6 +105,7 @@ export async function publishRecord(
   jobId: string,
   upload: typeof putPatentImage,
   identityRetry = 0,
+  deferredBatches?: Set<string>,
 ) {
   if (record.status !== 'ready') throw new Error('不完整的文献不能发布')
   const stage = config.stage || 'all'
@@ -228,18 +236,28 @@ export async function publishRecord(
         jobId,
         upload,
         identityRetry + 1,
+        deferredBatches,
       )
     }
     const storedDate = (existing?.pub_date || '').replace(
       /^(\d{4})(\d{2})(\d{2})$/,
       '$1-$2-$3',
     )
-    if (images && manifest?.publication_date && storedDate && manifest.publication_date !== storedDate)
-      throw new Error("PDF 公告日期与数据库不一致，请核对")
+    if (
+      images &&
+      manifest?.publication_date &&
+      storedDate &&
+      manifest.publication_date !== storedDate
+    )
+      throw new Error('PDF 公告日期与数据库不一致，请核对')
     const effectiveDate = metadata
       ? record.date || storedDate
       : storedDate || record.date
-    if (config.beforeDate && effectiveDate && effectiveDate >= config.beforeDate)
+    if (
+      config.beforeDate &&
+      effectiveDate &&
+      effectiveDate >= config.beforeDate
+    )
       throw new Error('公告日期超出原预览范围，请重新生成预览')
     batch = effectiveDate ? announcementBatch(effectiveDate, record.kind) : null
     record.metadataPending =
@@ -277,6 +295,7 @@ export async function publishRecord(
         ],
       )
     let id = old.rows[0]?.id
+    const isNewPatent = !id
     if (!id) {
       const created = await client.query<{ id: string }>(
         `INSERT INTO cnipa.patent
@@ -344,30 +363,7 @@ export async function publishRecord(
           record.claims ? JSON.stringify(record.claims) : null,
         ],
       )
-    for (const [table, column, value] of [
-      ['patent_applicant', 'name', record.applicant],
-      ['patent_inventor', 'name', record.inventor],
-    ] as const) {
-      for (const name of (metadata ? value : '')
-        .split(/[;；\n]/)
-        .map((x) => x.trim())
-        .filter(Boolean)) {
-        await client.query(
-          `INSERT INTO cnipa.${table}(patent_id,${column}) SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM cnipa.${table} WHERE patent_id=$1 AND ${column}=$2)`,
-          [id, name],
-        )
-      }
-    }
-    for (const code of (metadata ? record.ipc : '')
-      .split(/[;；\n]/)
-      .map((x) => x.trim())
-      .filter(Boolean)) {
-      const normalized = code.replace(/\s/g, '').toUpperCase()
-      await client.query(
-        `INSERT INTO cnipa.patent_ipc(patent_id,ipc_code,code_norm) SELECT $1,$2,$3 WHERE NOT EXISTS(SELECT 1 FROM cnipa.patent_ipc WHERE patent_id=$1 AND code_norm=$3)`,
-        [id, code, normalized],
-      )
-    }
+    if (metadata) await writeMetadataRelations(client, id!, record, isNewPatent)
     if (manifest) {
       await publishImages(
         client,
@@ -474,14 +470,18 @@ export async function publishRecord(
         removed = ids.length
       }
     }
-    for (const affectedBatch of affectedBatches)
-      await client.query(
-        `UPDATE sync_batches SET status='completed',completed_at=now(),
-      total_patents=(SELECT count(*) FROM cnipa.patent WHERE batch_id=$1),
-      imported_patents=(SELECT count(*) FROM cnipa.patent WHERE batch_id=$1) WHERE batch_code=$1 AND ftp_folder IS NULL`,
-        [affectedBatch],
-      )
+    if (!deferredBatches)
+      for (const affectedBatch of affectedBatches)
+        await client.query(
+          `UPDATE sync_batches SET status='completed',completed_at=now(),
+        total_patents=stats.total,imported_patents=stats.total
+        FROM (SELECT count(*) AS total FROM cnipa.patent WHERE batch_id=$1) stats
+        WHERE batch_code=$1 AND ftp_folder IS NULL`,
+          [affectedBatch],
+        )
     await client.query('COMMIT')
+    for (const affectedBatch of affectedBatches)
+      deferredBatches?.add(affectedBatch)
     return { skipped: false, removed }
   } catch (error) {
     await client.query('ROLLBACK')
@@ -489,4 +489,22 @@ export async function publishRecord(
   } finally {
     client.release()
   }
+}
+
+export async function refreshHistoryBatchCounts(
+  pool: pg.Pool,
+  batches: string[],
+) {
+  if (!batches.length) return
+  await pool.query(
+    `WITH counts AS MATERIALIZED (
+    SELECT b.batch_code,count(p.id) AS total
+    FROM sync_batches b LEFT JOIN cnipa.patent p ON p.batch_id=b.batch_code
+    WHERE b.batch_code=ANY($1::text[]) AND b.ftp_folder IS NULL
+    GROUP BY b.batch_code
+  ) UPDATE sync_batches b SET status='completed',completed_at=now(),
+    total_patents=counts.total,imported_patents=counts.total
+    FROM counts WHERE b.batch_code=counts.batch_code`,
+    [batches],
+  )
 }

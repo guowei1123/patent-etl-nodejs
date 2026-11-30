@@ -1,5 +1,12 @@
-@import 'tailwindcss';
+@import 'tailwindcss' source(none);
 @import 'tw-animate-css';
+
+/* 只扫描工作台源码，避免遍历导入结果、依赖缓存和其他子项目。 */
+@source './';
+@source '../components';
+@source '../features';
+@source '../hooks';
+@source '../lib';
 
 @custom-variant dark (&:is(.dark *));
 
