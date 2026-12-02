@@ -22,7 +22,14 @@ import {
   type MetadataOutcome,
 } from './metadata-chunks.ts'
 import { cleanupIntermediates } from './intermediate-cleanup.ts'
-import { hasPrepared, savePrepared } from './resume-checkpoint.ts'
+import {
+  hasMetadataScan,
+  hasPrepared,
+  metadataPreviewLifetime,
+  metadataSourceFingerprint,
+  reuseMetadataPreview,
+  savePrepared,
+} from './resume-checkpoint.ts'
 import {
   cancellationRequested,
   checkCancellation,
@@ -32,7 +39,9 @@ import {
 
 const id = process.argv[2]
 const job: HistoryJob = await getJob(id)
+delete job.matchingOutputBytes
 const directory = jobDirectory(id)
+const checkpointExcel = job.mode === 'import' && job.config.stage === 'metadata'
 const progressWriter = createProgressWriter(directory, () => saveJob(job))
 const deferredBatches = new Set<string>()
 let lastBatchRefresh = Date.now()
@@ -77,17 +86,18 @@ async function runPreparation(keys = false) {
         '--output',
         directory,
         ...(keys ? ['--keys'] : []),
+        ...(checkpointExcel ? ['--checkpoint-excel'] : []),
       ],
       {
         windowsHide: true,
         env: { ...process.env, PYTHONUTF8: '1' },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [checkpointExcel ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       },
     )
     let updates = Promise.resolve()
     let sourceError = ''
     let stopping = false
-    const cancellationTimer = setInterval(() => {
+    const cancellationTimer = checkpointExcel ? undefined : setInterval(() => {
       void cancellationRequested(directory)
         .then((requested) => {
           if (requested && !stopping) {
@@ -103,6 +113,14 @@ async function runPreparation(keys = false) {
         const item = JSON.parse(line)
         if (item.message) {
           job.message = String(item.message).slice(0, 240)
+          if (checkpointExcel && Number.isSafeInteger(item.scannedRows))
+            job.scannedRows = item.scannedRows
+          if (Number.isSafeInteger(item.candidateTotal))
+            job.candidateTotal = item.candidateTotal
+          if (Number.isSafeInteger(item.requestedTotal))
+            requestedTotal = item.requestedTotal
+          if (item.preparationProgress)
+            job.preparationProgress = item.preparationProgress
           updates = updates.then(() => saveJob(job))
         }
         if (typeof item.sourceError === 'string')
@@ -121,7 +139,7 @@ async function runPreparation(keys = false) {
       clearInterval(cancellationTimer)
       updates
         .then(() => {
-          if (stopping) reject(new JobCancelledError())
+          if (stopping || (checkpointExcel && code === 2)) reject(new JobCancelledError())
           else if (code === 0) resolve()
           else if (sourceError) reject(new PreparationSourceError(sourceError))
           else
@@ -131,12 +149,14 @@ async function runPreparation(keys = false) {
     })
   })
 }
+let requestedTotal = 0
 try {
   await checkCancellation(directory)
   job.pid = process.pid
   job.cancellationSupported = true
   job.status = 'processing'
-  job.message = '正在检查本阶段来源…'
+  delete job.preparationProgress
+  job.message = '正在启动导入任务…'
   await saveJob(job)
   if (job.mode === 'import') {
     if (['all', 'images'].includes(job.config.stage) && !isOssConfigured())
@@ -145,23 +165,72 @@ try {
     await saveJob(job)
     await setupHistorySchema(pool)
   }
-  const prepared = await hasPrepared(directory, job.config)
+  let prepared = await hasPrepared(directory, job.config)
+  if (!prepared && checkpointExcel && job.previewId && !job.processed) {
+    const preview = await getJob(job.previewId).catch(() => undefined)
+    if (
+      preview?.mode === 'preview' &&
+      preview.status === 'completed' &&
+      (preview.previewExpiresAt ?? 0) > Date.now()
+    ) {
+      job.message = '正在核对并复用基础信息预览…'
+      await saveJob(job)
+      prepared = await reuseMetadataPreview(
+        jobDirectory(preview.id),
+        directory,
+        job.config,
+      )
+      if (prepared)
+        job.candidateTotal = preview.candidateTotal ?? preview.summary.total
+    }
+  }
   if (!prepared) {
+    job.message = checkpointExcel && (await hasMetadataScan(directory))
+      ? '正在恢复基础信息检查进度…'
+      : '正在检查本阶段来源…'
+    await saveJob(job)
     if (['text', 'images'].includes(job.config.stage)) {
       await runPreparation(true)
       job.message = '正在按完整公开号分批匹配已有记录，准备待补齐文献…'
+      if (job.config.stage === 'text')
+        job.preparationProgress = { phase: 'match', completed: 0, total: requestedTotal }
       await saveJob(job)
-      await snapshotRequested(pool, directory, job.config, () =>
-        checkCancellation(directory),
+      let lastMatchUpdate = 0
+      await snapshotRequested(
+        pool, directory, job.config, () => checkCancellation(directory),
+        job.config.stage === 'text' ? async (checked) => {
+          if (checked !== requestedTotal && Date.now() - lastMatchUpdate < 1500) return
+          lastMatchUpdate = Date.now()
+          job.preparationProgress = { phase: 'match', completed: checked, total: requestedTotal }
+          await saveJob(job)
+        } : undefined,
       )
     }
+    const previewSource =
+      job.mode === 'preview' && job.config.stage === 'metadata'
+        ? await metadataSourceFingerprint(job.config.excelPath).catch(() => undefined)
+        : undefined
     await runPreparation()
     if (['text', 'images'].includes(job.config.stage))
       await appendFile(
         path.join(directory, 'source-errors.jsonl'),
         await readFile(path.join(directory, 'database-errors.jsonl')),
       )
-    await savePrepared(directory, job.config)
+    const cachePreview =
+      previewSource &&
+      previewSource ===
+        (await metadataSourceFingerprint(job.config.excelPath).catch(() => undefined))
+    await savePrepared(
+      directory,
+      job.config,
+      cachePreview ? previewSource : undefined,
+    )
+    if (cachePreview) job.previewExpiresAt = Date.now() + metadataPreviewLifetime
+  }
+  delete job.preparationProgress
+  if (job.mode === 'import') {
+    job.message = `正在入库，已处理 ${job.processed} 件文献…`
+    await saveJob(job)
   }
   const resumeFrom = job.processed
   const records = parseJsonLines(
@@ -210,7 +279,7 @@ try {
     result: bulkResult,
     error: bulkError,
   } of outcomes) {
-    await checkCancellation(directory)
+    // The iterator checks before submitting work. Record every committed outcome.
     job.summary.total++
     if (record.status === 'blocked') job.summary.blocked++
     else job.summary.ready++
@@ -264,10 +333,14 @@ try {
     error instanceof JobCancelledError ||
     (await cancellationRequested(directory))
   job.status = cancelled ? 'cancelled' : 'failed'
-  if (cancelled)
-    job.message =
-      '任务已取消，已入库数据保留。重新创建任务时会跳过内容一致的已入库记录。'
-  else if (error instanceof PreparationSourceError) job.message = error.message
+  if (cancelled) {
+    if (job.mode === 'preview') job.message = '预览已取消。'
+    else if (job.processed)
+      job.message = `任务已停止，已保存 ${job.processed} 件文献的处理进度。`
+    else if (job.scannedRows !== undefined)
+      job.message = `任务已停止，基础信息已检查 ${job.scannedRows} 行。`
+    else job.message = '任务已停止，已入库数据保留。'
+  } else if (error instanceof PreparationSourceError) job.message = error.message
   else if (
     error instanceof Error &&
     /^预览数据第 \d+ 行格式错误，请重新生成预览$/.test(error.message)
@@ -294,12 +367,12 @@ try {
       if (job.status !== 'cancelled') job.status = 'failed'
       job.message = '已入库数据保留，但批次统计更新失败，请检查数据库后重试。'
     }
-    await progressWriter.flush(true)
+    await progressWriter.flush(true, false)
     await saveJob(job)
-  } finally {
-    await pool.end()
-    await cleanupIntermediates(directory, job.status).catch((error) => {
+    await cleanupIntermediates(directory, job.status, job.previewExpiresAt).catch((error) => {
       console.error(error instanceof Error ? error.message : '中间文件清理失败')
     })
+  } finally {
+    await pool.end()
   }
 }

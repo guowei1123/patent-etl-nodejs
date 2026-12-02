@@ -1,6 +1,8 @@
+import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   access: vi.fn(),
+  stat: vi.fn(),
   realpath: vi.fn(),
   rm: vi.fn(),
   writeFile: vi.fn(),
@@ -41,6 +43,35 @@ describe('历史任务中间文件自动清理', () => {
       expect(mocks.writeFile).toHaveBeenCalledTimes(1)
     },
   )
+  it('停止后保留 Excel 检查点和 SQLite 日志，完成后删除', async () => {
+    mocks.stat.mockResolvedValue({ isFile: () => true })
+    await cleanupIntermediates('job', 'cancelled')
+    const isScanCache = ([file]: unknown[]) =>
+      /index[.]sqlite|metadata-scan[.]checkpoint/.test(String(file))
+    expect(mocks.rm.mock.calls.some(isScanCache)).toBe(false)
+
+    mocks.rm.mockClear()
+    await cleanupIntermediates('job', 'completed')
+    expect(mocks.rm.mock.calls.filter(isScanCache)).toHaveLength(5)
+  })
+
+  it('预览缓存到期前保留候选，到期后即使已清理过也会删除', async () => {
+    await cleanupIntermediates('job', 'completed', Date.now() + 60000)
+    expect(
+      mocks.rm.mock.calls.some(([name]) => path.basename(name) === 'records.jsonl'),
+    ).toBe(false)
+
+    mocks.rm.mockClear()
+    mocks.access.mockRejectedValueOnce(
+      Object.assign(new Error('missing'), { code: 'ENOENT' }),
+    )
+    mocks.access.mockResolvedValueOnce(undefined)
+    await cleanupIntermediates('job', 'completed', Date.now() - 60000)
+    expect(mocks.rm.mock.calls.map(([name]) => path.basename(name))).toEqual([
+      'records.jsonl',
+    ])
+  })
+
   it('迁移中不清理', async () => {
     mocks.access.mockResolvedValue(undefined)
     await cleanupIntermediates('job', 'completed')

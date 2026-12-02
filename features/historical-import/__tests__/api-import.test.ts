@@ -68,6 +68,14 @@ describe('历史导入可直接使用当前配置', () => {
     expect(mocks.createJob).toHaveBeenCalledWith(config, 'import')
   })
 
+  it('基础信息导入将选定预览交给后台核对', async () => {
+    const previewId = 'f3d61bef-b489-41c5-aecb-acff0041af87'
+    const response = await post({ action: 'import', config, previewId })
+    expect(response.status).toBe(202)
+    expect(mocks.getJob).not.toHaveBeenCalled()
+    expect(mocks.createJob).toHaveBeenCalledWith(config, 'import', previewId)
+  })
+
   it('配置不完整时拒绝导入', async () => {
     expect(
       (await post({ action: 'import', config: { ...config, excelPath: '' } }))
@@ -92,7 +100,9 @@ describe('历史导入可直接使用当前配置', () => {
 
   it('兼容旧客户端使用已完成预览发起导入，保留原日期范围', async () => {
     const saved = { ...config, beforeDate: '2023-01-01' }
+    const previewId = 'f3d61bef-b489-41c5-aecb-acff0041af87'
     mocks.getJob.mockResolvedValue({
+      id: previewId,
       mode: 'preview',
       status: 'completed',
       summary: { ready: 1 },
@@ -102,11 +112,11 @@ describe('历史导入可直接使用当前配置', () => {
       (
         await post({
           action: 'import',
-          previewId: 'f3d61bef-b489-41c5-aecb-acff0041af87',
+          previewId,
         })
       ).status,
     ).toBe(202)
-    expect(mocks.createJob).toHaveBeenCalledWith(saved, 'import')
+    expect(mocks.createJob).toHaveBeenCalledWith(saved, 'import', previewId)
   })
 
   it('继续阻止跨站导入请求', async () => {

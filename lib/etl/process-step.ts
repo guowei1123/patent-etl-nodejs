@@ -711,6 +711,9 @@ export async function runProcessStep(batchCode: string): Promise<StepResult> {
       await withPreparedArchiveFiles(
         tempPath,
         async (filesToExtract) => {
+          const diagnosticMessage = `[解压诊断 v3] 开始解压，输出目录：${extractDir}`
+          console.info(diagnosticMessage)
+          await addLog(batchCode, 'info', diagnosticMessage)
           await addLog(
             batchCode,
             'info',
@@ -724,7 +727,17 @@ export async function runProcessStep(batchCode: string): Promise<StepResult> {
             (current) => {
               updateBatchProgress(batchCode, undefined, current)
             },
+            {
+              onProgress: (fileName, bytesWritten) => {
+                void addLog(
+                  batchCode,
+                  'info',
+                  `外层解压进度：${fileName}，本次已写入 ${Math.round(bytesWritten / 1024 / 1024)} MB`,
+                ).catch((error) => console.error('记录解压进度失败:', error))
+              },
+            },
           )
+          await addLog(batchCode, 'info', '外层压缩包解压完成，开始校验内层 ZIP')
         },
         {
           beforeMerge: async (group) => {

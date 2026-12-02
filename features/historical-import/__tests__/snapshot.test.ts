@@ -34,6 +34,7 @@ describe('分批关联数据库', () => {
         })),
       rowCount: 250,
     }))
+    const report = vi.fn<(checked: number) => Promise<void>>()
     await snapshotRequested(
       { query } as unknown as pg.Pool,
       directory,
@@ -42,8 +43,11 @@ describe('分批关联数据库', () => {
         descriptionPath: 'test.parquet',
         columns: {},
       }),
+      undefined,
+      report,
     )
     expect(query).toHaveBeenCalledTimes(2)
+    expect(report.mock.calls).toEqual([[250], [251]])
     expect((query.mock.calls[0][1][0] as string[]).length).toBe(750)
     expect((query.mock.calls[1][1][0] as string[]).length).toBe(3)
     expect(

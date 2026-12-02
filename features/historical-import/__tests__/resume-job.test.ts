@@ -9,13 +9,17 @@ const mocks = vi.hoisted(() => ({
   access: vi.fn(),
   spawn: vi.fn(),
   prepared: vi.fn(),
+  metadataScan: vi.fn(),
 }))
 vi.mock('node:fs/promises', async (original) => ({
   ...(await original<typeof import('node:fs/promises')>()),
   ...mocks,
 }))
 vi.mock('node:child_process', () => ({ spawn: mocks.spawn }))
-vi.mock('../resume-checkpoint', () => ({ hasPrepared: mocks.prepared }))
+vi.mock('../resume-checkpoint', () => ({
+  hasPrepared: mocks.prepared,
+  hasMetadataScan: mocks.metadataScan,
+}))
 vi.mock('../intermediate-cleanup', () => ({ cleanupIntermediates: vi.fn() }))
 import { resumeJob } from '../jobs'
 const id = 'f3d61bef-b489-41c5-aecb-acff0041af87'
@@ -63,6 +67,20 @@ describe('继续原导入任务', () => {
       mocks.rm.mock.calls.some((c) => String(c[0]).endsWith('cancel.json')),
     ).toBe(true)
   })
+  it('从停止的 Excel 扫描任务恢复，并保留原任务和已扫描行数', async () => {
+    job.status = 'cancelled'
+    job.processed = 0
+    job.scannedRows = 2350
+    mocks.prepared.mockResolvedValue(false)
+    mocks.metadataScan.mockResolvedValue(true)
+
+    const resumed = await resumeJob(id)
+    expect(resumed.id).toBe(id)
+    expect(resumed.scannedRows).toBe(2350)
+    expect(resumed.status).toBe('pending')
+    expect(mocks.spawn).toHaveBeenCalledTimes(1)
+  })
+
   it('没有完整预处理结果时拒绝假装续跑', async () => {
     mocks.prepared.mockResolvedValue(false)
     await expect(resumeJob(id)).rejects.toThrow('没有完整')

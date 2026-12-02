@@ -172,16 +172,18 @@ export async function historyPOST(request: NextRequest) {
       )
         throw new Error('请先完成预览，并补齐至少一件可导入文献')
       return NextResponse.json(
-        { success: true, data: await createJob(preview.config, 'import') },
+        { success: true, data: await createJob(preview.config, 'import', preview.id) },
         { status: 202 },
       )
     }
     const config = configSchema.parse(body.config)
-    if (action === 'import')
-      return NextResponse.json(
-        { success: true, data: await createJob(config, 'import') },
-        { status: 202 },
-      )
+    if (action === 'import') {
+      const previewId = z.string().uuid().safeParse(body.previewId)
+      const job = previewId.success && config.stage === 'metadata'
+        ? await createJob(config, 'import', previewId.data)
+        : await createJob(config, 'import')
+      return NextResponse.json({ success: true, data: job }, { status: 202 })
+    }
     if (action === 'inspect')
       return NextResponse.json({
         success: true,

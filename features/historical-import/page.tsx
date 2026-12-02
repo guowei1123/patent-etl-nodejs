@@ -90,6 +90,13 @@ const labels = {
   completed: '已完成',
   failed: '失败',
 }
+function jobStatusLabel(job: HistoryJob) {
+  if (job.mode === 'import') {
+    if (job.status === 'cancelling') return '正在停止'
+    if (job.status === 'cancelled') return '已停止'
+  }
+  return labels[job.status]
+}
 const stageLabels = {
   metadata: '基础信息',
   text: '正文',
@@ -104,6 +111,15 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 
 export default function HistoricalImportPage() {
   const [config, setConfig] = useState<ImportConfig>(initial)
+  const [separateTextSources, setSeparateTextSources] = useState(false)
+  const sharedTextSource = config.stage === 'text' && !separateTextSources
+  function loadConfig(saved: ImportConfig) {
+    setConfig(saved)
+    setSeparateTextSources(
+      saved.descriptionPath !== saved.claimsPath ||
+        saved.descriptionKey !== saved.claimsKey,
+    )
+  }
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [inspection, setInspection] = useState<Record<
@@ -144,6 +160,11 @@ export default function HistoricalImportPage() {
   const job =
     jobs.find((item) => item.id === selected) || activeJobs[0] || jobs[0]
   const active = activeJobs.length > 0
+  const preparation = job?.preparationProgress
+  const preparationUnit =
+    preparation?.phase === 'match' ? '个公开号' : '个 Parquet 读取项'
+  const progressTotal = preparation?.total ?? job?.candidateTotal ?? 0
+  const progressDone = preparation?.completed ?? job?.processed ?? 0
   async function showImages(publication: string) {
     if (!job) return
     setBusy('images')
@@ -174,7 +195,17 @@ export default function HistoricalImportPage() {
       const response = await fetch('/api/historical-import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, config }),
+        body: JSON.stringify({
+          action,
+          config,
+          previewId:
+            action === 'import' &&
+            config.stage === 'metadata' &&
+            job?.mode === 'preview' &&
+            job.status === 'completed'
+              ? job.id
+              : undefined,
+        }),
       })
       const body = await response.json()
       if (!response.ok)
@@ -184,7 +215,7 @@ export default function HistoricalImportPage() {
         toast.success('来源字段已读取，请核对列名映射')
       } else {
         setSelected(body.data.id)
-        if (action === 'preview') setConfig(body.data.config)
+        if (action === 'preview') loadConfig(body.data.config)
         await mutate()
         toast.success(
           action === 'preview' ? '预览任务已创建' : '导入任务已创建',
@@ -199,7 +230,8 @@ export default function HistoricalImportPage() {
       setBusy(null)
     }
   }
-  async function cancelTask(jobId: string) {
+  async function cancelTask(jobId: string, mode: HistoryJob['mode']) {
+    const actionLabel = mode === 'import' ? '停止' : '取消'
     setBusy('cancel')
     try {
       const response = await fetch('/api/historical-import', {
@@ -208,15 +240,20 @@ export default function HistoricalImportPage() {
         body: JSON.stringify({ action: 'cancel', jobId }),
       })
       const body = await response.json()
-      if (!response.ok) throw new Error(body.error || '取消失败，请重试')
+      if (!response.ok)
+        throw new Error(body.error || `${actionLabel}失败，请重试`)
       await mutate()
       toast.success(
         ['cancelled', 'completed', 'failed'].includes(body.data.status)
           ? '任务已结束'
-          : '已请求取消，已入库数据将保留',
+          : mode === 'import'
+            ? '正在停止并保存进度'
+            : '正在取消预览',
       )
     } catch (caught) {
-      toast.error(caught instanceof Error ? caught.message : '取消失败，请重试')
+      toast.error(
+        caught instanceof Error ? caught.message : `${actionLabel}失败，请重试`,
+      )
     } finally {
       setBusy(null)
     }
@@ -301,7 +338,8 @@ export default function HistoricalImportPage() {
         ? key === 'excelPath'
         : config.stage === 'images'
           ? key === 'pdfPath'
-          : ['descriptionPath', 'claimsPath'].includes(key)),
+          : key === 'descriptionPath' ||
+            (!sharedTextSource && key === 'claimsPath')),
   )
   const mapping: Array<[keyof ImportConfig['columns'], string]> = [
     ['publication', '公开（公告）号'],
@@ -342,9 +380,7 @@ export default function HistoricalImportPage() {
             <LoaderCircle aria-hidden="true" />
             <AlertTitle>有任务正在运行</AlertTitle>
             <AlertDescription>
-              <p>
-                新建任务前，请等待运行中的任务结束，或查看该任务并取消。已取消的任务不会阻止新建。
-              </p>
+              <p>新建任务前，请等待运行中的任务结束，或查看该任务并停止。</p>
               {activeJobs.map((running) => (
                 <div
                   key={running.id}
@@ -409,20 +445,60 @@ export default function HistoricalImportPage() {
               {config.stage === 'images'
                 ? '目标 PDF 先解压，再提取摘要附图和说明书附图。压缩包检查最多展示 10 项样例。'
                 : config.stage === 'text'
-                  ? '至少填写一种 Parquet 来源。按完整公开号建立或更新记录，无需先提供 Excel。'
+                  ? '同一份 Parquet 可同时导入说明书和权利要求。按完整公开号建立或更新记录。'
                   : '路径指运行本工作台的服务器本机路径。目录中的文件会递归读取，Excel 默认使用第一个工作表。'}
             </FieldDescription>
             <FieldGroup className="grid gap-4 lg:grid-cols-2">
+              {config.stage === 'text' && (
+                <Field orientation="horizontal">
+                  <Checkbox
+                    id="separate-text-sources"
+                    checked={separateTextSources}
+                    onCheckedChange={(checked) => {
+                      setSeparateTextSources(checked === true)
+                      if (checked !== true) {
+                        const useDescription = !!config.descriptionPath
+                        const source = useDescription
+                          ? config.descriptionPath
+                          : config.claimsPath
+                        const key = useDescription
+                          ? config.descriptionKey
+                          : config.claimsKey
+                        setConfig({
+                          ...config,
+                          descriptionPath: source,
+                          claimsPath: source,
+                          descriptionKey: key,
+                          claimsKey: key,
+                        })
+                      }
+                    }}
+                  />
+                  <FieldLabel htmlFor="separate-text-sources">
+                    单独指定说明书或权利要求来源
+                  </FieldLabel>
+                </Field>
+              )}
               {visiblePaths.map(([key, label, placeholder]) => (
                 <Field key={key}>
-                  <FieldLabel htmlFor={key}>{label}</FieldLabel>
+                  <FieldLabel htmlFor={key}>
+                    {sharedTextSource ? '说明书与权利要求 Parquet' : label}
+                  </FieldLabel>
                   <Input
                     id={key}
-                    required={config.stage !== 'text'}
+                    required={config.stage !== 'text' || sharedTextSource}
                     value={config[key]}
                     placeholder={placeholder}
                     onChange={(event) =>
-                      setConfig({ ...config, [key]: event.target.value })
+                      setConfig(
+                        sharedTextSource
+                          ? {
+                              ...config,
+                              descriptionPath: event.target.value,
+                              claimsPath: event.target.value,
+                            }
+                          : { ...config, [key]: event.target.value },
+                      )
                     }
                   />
                 </Field>
@@ -473,19 +549,32 @@ export default function HistoricalImportPage() {
                 )
                   .filter(
                     ([key]) =>
-                      config.stage === 'all' ||
-                      (key === 'sheet'
-                        ? config.stage === 'metadata'
-                        : config.stage === 'text'),
+                      !(sharedTextSource && key === 'claimsKey') &&
+                      (config.stage === 'all' ||
+                        (key === 'sheet'
+                          ? config.stage === 'metadata'
+                          : config.stage === 'text')),
                   )
                   .map(([key, label]) => (
                     <Field key={key}>
-                      <FieldLabel htmlFor={key}>{label}</FieldLabel>
+                      <FieldLabel htmlFor={key}>
+                        {sharedTextSource && key === 'descriptionKey'
+                          ? '公开号列'
+                          : label}
+                      </FieldLabel>
                       <Input
                         id={key}
                         value={config[key]}
                         onChange={(event) =>
-                          setConfig({ ...config, [key]: event.target.value })
+                          setConfig(
+                            sharedTextSource && key === 'descriptionKey'
+                              ? {
+                                  ...config,
+                                  descriptionKey: event.target.value,
+                                  claimsKey: event.target.value,
+                                }
+                              : { ...config, [key]: event.target.value },
+                          )
                         }
                       />
                     </Field>
@@ -623,8 +712,10 @@ export default function HistoricalImportPage() {
             {Object.entries(inspection).map(([key, source]) => (
               <details key={key}>
                 <summary className="cursor-pointer text-sm focus-visible:outline-offset-4">
-                  {paths.find(([name]) => name === key)?.[1]} ·{' '}
-                  {number.format(source.fileCount)} 个文件
+                  {key === 'textPath'
+                    ? '说明书与权利要求 Parquet'
+                    : paths.find(([name]) => name === key)?.[1]}{' '}
+                  · {number.format(source.fileCount)} 个文件
                 </summary>
                 {source.samples.map((file) => (
                   <div
@@ -665,7 +756,7 @@ export default function HistoricalImportPage() {
                       job.status === 'failed' ? 'destructive' : 'secondary'
                     }
                   >
-                    {labels[job.status]}
+                    {jobStatusLabel(job)}
                   </Badge>
                   <span className="text-sm">
                     {job.mode === 'preview' ? '预览任务' : '导入任务'}·{' '}
@@ -682,7 +773,7 @@ export default function HistoricalImportPage() {
                       variant="outline"
                       size="sm"
                       disabled={!!busy || job.status === 'cancelling'}
-                      onClick={() => cancelTask(job.id)}
+                      onClick={() => cancelTask(job.id, job.mode)}
                     >
                       {busy === 'cancel' || job.status === 'cancelling' ? (
                         <LoaderCircle
@@ -692,30 +783,61 @@ export default function HistoricalImportPage() {
                       ) : (
                         <Square data-icon="inline-start" />
                       )}
-                      {job.status === 'cancelling' ? '取消中…' : '取消任务'}
+                      {job.mode === 'import'
+                        ? job.status === 'cancelling'
+                          ? '正在停止…'
+                          : '停止导入'
+                        : job.status === 'cancelling'
+                          ? '取消中…'
+                          : '取消预览'}
                     </Button>
                   )}
                 </div>
                 <p className="text-sm break-words" aria-live="polite">
                   {job.message}
                 </p>
-                <Progress
-                  value={
-                    job.status === 'completed'
-                      ? 100
-                      : job.summary.total
-                        ? Math.min(
-                            (job.processed / job.summary.total) * 100,
-                            99,
-                          )
-                        : 0
-                  }
-                  aria-label="历史数据处理进度"
-                />
+                {preparation && (
+                  <p className="text-muted-foreground text-sm tabular-nums">
+                    已处理 {number.format(preparation.completed)}
+                    {preparation.total > 0 &&
+                      ` / ${number.format(preparation.total)}`}{' '}
+                    {preparationUnit}
+                    {preparation.rows !== undefined &&
+                      ` · 已读取 ${number.format(preparation.rows)} 行正文`}
+                  </p>
+                )}
+                {!preparation && job.matchingOutputBytes !== undefined && (
+                  <p className="text-muted-foreground text-sm tabular-nums">
+                    已生成{' '}
+                    {number.format(
+                      Math.round((job.matchingOutputBytes / 1024 / 1024) * 10) /
+                        10,
+                    )}{' '}
+                    MB 匹配结果
+                  </p>
+                )}
+                {!preparation && progressTotal > 0 && (
+                  <p className="text-muted-foreground text-sm tabular-nums">
+                    已处理 {number.format(progressDone)} /{' '}
+                    {number.format(progressTotal)} 件候选文献
+                  </p>
+                )}
+                {(progressTotal > 0 || job.status === 'completed') && (
+                  <Progress
+                    value={
+                      job.status === 'completed'
+                        ? 100
+                        : Math.min((progressDone / progressTotal) * 100, 100)
+                    }
+                    aria-label={
+                      preparation ? '当前准备步骤进度' : '候选文献处理进度'
+                    }
+                  />
+                )}
                 <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
                   {(
                     [
-                      ['候选文献', job.summary.total],
+                      ['候选文献', job.candidateTotal ?? job.summary.total],
                       ['可导入', job.summary.ready],
                       ['待补齐', job.summary.blocked],
                       ['已导入', job.summary.imported],
@@ -862,7 +984,7 @@ export default function HistoricalImportPage() {
                         {item.mode === 'preview' ? '预览' : '导入'}·{' '}
                         {stageLabels[item.config.stage || 'all']}
                       </TableCell>
-                      <TableCell>{labels[item.status]}</TableCell>
+                      <TableCell>{jobStatusLabel(item)}</TableCell>
                       <TableCell className="text-right tabular-nums">
                         {number.format(item.processed)}
                       </TableCell>
@@ -872,7 +994,7 @@ export default function HistoricalImportPage() {
                           size="sm"
                           onClick={() => {
                             setSelected(item.id)
-                            if (item.mode === 'preview') setConfig(item.config)
+                            if (item.mode === 'preview') loadConfig(item.config)
                           }}
                         >
                           查看任务

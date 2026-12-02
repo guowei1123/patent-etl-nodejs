@@ -8,22 +8,27 @@ export type MetadataOutcome = {
 }
 
 // Split only after the failed batch has rolled back. Preserve source order for grant cleanup.
-export async function publishMetadataChunks(
+export async function* publishMetadataChunks(
   records: ImportRecord[],
   batch: (records: ImportRecord[]) => Promise<PublishResult[]>,
   individual: (record: ImportRecord) => Promise<PublishResult>,
   checkCancellation: () => Promise<void>,
-): Promise<MetadataOutcome[]> {
+): AsyncGenerator<MetadataOutcome> {
   await checkCancellation()
   const ready = records.filter((r) => r.status === 'ready')
-  if (!ready.length) return records.map((record) => ({ record }))
+  if (!ready.length) {
+    for (const record of records) yield { record }
+    return
+  }
   try {
     const results = await batch(ready)
     let index = 0
-    return records.map((record) => ({
-      record,
-      result: record.status === 'ready' ? results[index++] : undefined,
-    }))
+    for (const record of records) {
+      yield {
+        record,
+        result: record.status === 'ready' ? results[index++] : undefined,
+      }
+    }
   } catch (error) {
     // Availability/permission failures are not bad input rows; do not fan out retries.
     const code = (error as { code?: string })?.code || ''
@@ -35,32 +40,25 @@ export async function publishMetadataChunks(
     await checkCancellation()
     if (records.length > 1) {
       const mid = Math.floor(records.length / 2)
-      return [
-        ...(await publishMetadataChunks(
-          records.slice(0, mid),
-          batch,
-          individual,
-          checkCancellation,
-        )),
-        ...(await publishMetadataChunks(
-          records.slice(mid),
-          batch,
-          individual,
-          checkCancellation,
-        )),
-      ]
+      yield* publishMetadataChunks(
+        records.slice(0, mid), batch, individual, checkCancellation,
+      )
+      yield* publishMetadataChunks(
+        records.slice(mid), batch, individual, checkCancellation,
+      )
+      return
     }
     try {
-      return [{ record: records[0], result: await individual(records[0]) }]
+      yield { record: records[0], result: await individual(records[0]) }
     } catch (error) {
-      return [{ record: records[0], error }]
+      yield { record: records[0], error }
     }
   }
 }
 
 export async function* metadataBatches(
   records: AsyncIterable<ImportRecord>,
-  publish: (records: ImportRecord[]) => Promise<MetadataOutcome[]>,
+  publish: (records: ImportRecord[]) => AsyncIterable<MetadataOutcome> | Promise<MetadataOutcome[]>,
   size = 500,
 ) {
   let pending: ImportRecord[] = []

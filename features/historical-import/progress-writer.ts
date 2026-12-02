@@ -12,12 +12,12 @@ export function createProgressWriter(
     add(record: unknown) {
       pending.push(JSON.stringify(record) + '\n')
     },
-    async flush(force = false) {
+    async flush(force = false, saveState = true) {
       if (!pending.length) return
       if (!force && pending.length < 100 && Date.now() - lastSaved < 500) return
       await appendFile(path.join(directory, 'results.jsonl'), pending.join(''))
       pending = []
-      await save()
+      if (saveState) await save()
       lastSaved = Date.now()
     },
   }

@@ -50,7 +50,8 @@ docs/*.pdf
 
 # ETL data
 /data/
-/.local-services/
+/.local-services/*
+!/.local-services/fastexcel/
 /test/
 /.venv-pdf/
 __pycache__/

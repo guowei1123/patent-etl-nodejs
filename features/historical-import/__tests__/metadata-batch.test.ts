@@ -2,7 +2,7 @@ import pg from 'pg'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { publishMetadataBatch } from '../metadata-batch'
-import { metadataBatches, publishMetadataChunks } from '../metadata-chunks'
+import { metadataBatches, publishMetadataChunks, type MetadataOutcome } from '../metadata-chunks'
 import { publishRecord, setupHistorySchema } from '../publish'
 import { configSchema, type ImportRecord } from '../model'
 
@@ -32,6 +32,12 @@ const record = (n: number): ImportRecord => ({
   reasons: [],
 })
 
+async function collect(outcomes: AsyncIterable<MetadataOutcome>) {
+  const records: MetadataOutcome[] = []
+  for await (const outcome of outcomes) records.push(outcome)
+  return records
+}
+
 describe('metadata chunk recovery', () => {
   it('processes bounded chunks and the final partial chunk', async () => {
     async function* source() {
@@ -57,7 +63,7 @@ describe('metadata chunk recovery', () => {
   it('stops before writing when cancellation is requested', async () => {
     let written = false
     await expect(
-      publishMetadataChunks(
+      collect(publishMetadataChunks(
         [record(1)],
         async () => {
           written = true
@@ -67,14 +73,37 @@ describe('metadata chunk recovery', () => {
         async () => {
           throw new Error('cancelled')
         },
-      ),
+      )),
     ).rejects.toThrow('cancelled')
     expect(written).toBe(false)
   })
+  it('reports a committed sub-batch before observing a stop on the next sub-batch', async () => {
+    let stopped = false
+    const first = record(1)
+    const second = record(2)
+    const write = async (items: ImportRecord[]) => {
+      if (items.length > 1) throw new Error('split the batch')
+      expect(items).toEqual([first])
+      stopped = true
+      return [{ skipped: false, removed: 0 }]
+    }
+    const outcomes = publishMetadataChunks(
+      [first, second],
+      write,
+      async () => { throw new Error('unexpected retry') },
+      async () => { if (stopped) throw new Error('stopped') },
+    )
+    expect((await outcomes.next()).value).toMatchObject({
+      record: first,
+      result: { skipped: false },
+    })
+    await expect(outcomes.next()).rejects.toThrow('stopped')
+  })
+
   it('isolates failed rows in source order without replaying committed batches', async () => {
     const calls: number[] = []
     const rows = [record(1), record(2), record(3)]
-    const outcomes = await publishMetadataChunks(
+    const outcomes = await collect(publishMetadataChunks(
       rows,
       async (items) => {
         if (items.some((r) => r === rows[1])) throw new Error('conflict')
@@ -85,7 +114,7 @@ describe('metadata chunk recovery', () => {
         throw new Error('row failure')
       },
       async () => {},
-    )
+    ))
     expect(calls).toEqual([1, 3])
     expect(outcomes.map((o) => o.record)).toEqual(rows)
     expect(outcomes[1].error).toBeInstanceOf(Error)
@@ -224,7 +253,7 @@ describe.skipIf(process.env.HISTORY_BATCH_TEST !== '1')(
           )
         ).rowCount,
       ).toBe(0)
-      const outcomes = await publishMetadataChunks(
+      const outcomes = await collect(publishMetadataChunks(
         [good, bad],
         (items) => publishMetadataBatch(pool, items, config, 'retry', batches),
         (r) =>
@@ -240,7 +269,7 @@ describe.skipIf(process.env.HISTORY_BATCH_TEST !== '1')(
             batches,
           ),
         async () => {},
-      )
+      ))
       expect(outcomes[0].result?.skipped).toBe(false)
       expect(outcomes[1].error).toBeInstanceOf(Error)
     })

@@ -12,6 +12,7 @@ export async function snapshotRequested(
   directory: string,
   config: ImportConfig,
   checkCancelled: () => Promise<void> = async () => {},
+  report?: (checked: number) => Promise<void>,
 ) {
   if (!['text', 'images'].includes(config.stage))
     throw new Error('本阶段不需要公开号匹配')
@@ -24,6 +25,7 @@ export async function snapshotRequested(
     crlfDelay: Infinity,
   })
   let chunk: string[] = []
+  let checked = 0
   async function flush() {
     await checkCancelled()
     if (!chunk.length) return
@@ -92,7 +94,9 @@ export async function snapshotRequested(
         }) + '\n',
       )
     }
+    checked += chunk.length
     chunk = []
+    await report?.(checked)
   }
   for await (const line of requested) {
     await checkCancelled()

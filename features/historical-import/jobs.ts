@@ -17,7 +17,7 @@ import type { HistoryJob, ImportConfig, SavedImportConfig } from './model.ts'
 import { emptySummary } from './model.ts'
 import { cancellationRequested, stopLegacyWorker } from './cancellation.ts'
 import { cleanupIntermediates } from './intermediate-cleanup.ts'
-import { hasPrepared } from './resume-checkpoint.ts'
+import { hasMetadataScan, hasPrepared } from './resume-checkpoint.ts'
 
 export const jobRoot = path.resolve('data/historical-import')
 export const pythonPath = () =>
@@ -53,14 +53,31 @@ export async function getJob(id: string): Promise<HistoryJob> {
   const job: HistoryJob = JSON.parse(
     await readFile(path.join(jobDirectory(id), 'state.json'), 'utf8'),
   )
+  const directory = jobDirectory(id)
+  if (
+    job.config.stage === 'text' &&
+    job.status === 'processing' &&
+    !job.preparationProgress &&
+    job.message.startsWith('正在按完整公开号分批匹配已有记录')
+  ) {
+    job.matchingOutputBytes = await stat(path.join(directory, 'database-records.jsonl'))
+      .then((file) => file.size)
+      .catch(() => undefined)
+  }
   job.resumeAvailable =
-    job.mode === 'import' && (await hasPrepared(jobDirectory(id), job.config))
+    job.mode === 'import' &&
+    job.status !== 'completed' &&
+    ((await hasPrepared(directory, job.config)) ||
+      (job.config?.stage === 'metadata' && job.processed === 0 &&
+        ((await hasMetadataScan(directory)) || job.cancellationSupported === true)))
   if (
     ['pending', 'processing', 'cancelling'].includes(job.status) &&
     (await cancellationRequested(jobDirectory(id)))
   ) {
     job.status = 'cancelling'
-    job.message = '正在取消，等待当前操作结束；已入库数据保留。'
+    job.message = job.mode === 'import'
+      ? '正在停止，等待当前操作结束并保存进度。'
+      : '正在取消预览。'
   }
   return job
 }
@@ -112,7 +129,7 @@ export async function listJobs() {
           const cancelled = job.status === 'cancelling'
           job.status = cancelled ? 'cancelled' : 'failed'
           job.message = cancelled
-            ? '任务已取消，已入库数据保留。'
+            ? (job.resumeAvailable ? '任务已停止，已保存可恢复的进度。' : '任务已停止，已入库数据保留。')
             : '后台进程已结束，请重新创建任务；已入库记录可在重试时复用。'
           await saveJob(job)
           if (!cancelled && job.resumeAvailable) {
@@ -123,9 +140,9 @@ export async function listJobs() {
       }
       jobs.push(job)
       if (['completed', 'failed', 'cancelled'].includes(job.status))
-        await cleanupIntermediates(jobDirectory(job.id), job.status).catch(
-          () => {},
-        )
+        await cleanupIntermediates(
+          jobDirectory(job.id), job.status, job.previewExpiresAt,
+        ).catch(() => {})
     } catch {
       /* An incomplete state file never prevents listing other jobs. */
     }
@@ -193,6 +210,7 @@ export async function validateSources(config: ImportConfig) {
 export async function createJob(
   config: SavedImportConfig,
   mode: HistoryJob['mode'],
+  previewId?: string,
 ) {
   try {
     await access(path.resolve('data/historical-import-migration.lock'))
@@ -213,6 +231,7 @@ export async function createJob(
     summary: emptySummary(),
     processed: 0,
     cancellationSupported: true,
+    previewId,
     sample: [],
   }
   await saveJob(job)
@@ -259,7 +278,7 @@ export async function resumeJob(id: string) {
     if (!['failed', 'cancelled'].includes(job.status))
       throw new Error('任务尚未结束，不能重复恢复')
     if (!job.resumeAvailable)
-      throw new Error('没有完整预处理检查点，请重新创建任务')
+      throw new Error('没有完整的恢复检查点，请重新创建任务')
     await rm(path.join(directory, 'cancel.json'), { force: true })
     const results = await readFile(
       path.join(directory, 'results.jsonl'),
@@ -275,7 +294,9 @@ export async function resumeJob(id: string) {
       'utf8',
     )
     job.status = 'pending'
-    job.message = `正在从第 ${job.processed + 1} 件文献继续，无需重新检查基础信息…`
+    job.message = job.processed
+      ? `正在从第 ${job.processed + 1} 件文献继续导入…`
+      : '正在恢复来源检查或入库进度…'
     delete job.pid
     await saveJob(job)
     return await launchJob(job)

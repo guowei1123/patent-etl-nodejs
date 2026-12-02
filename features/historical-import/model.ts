@@ -114,6 +114,17 @@ export interface HistoryJob {
   cancellationSupported?: boolean
   internalValidation?: boolean
   resumeAvailable?: boolean
+  scannedRows?: number
+  candidateTotal?: number
+  preparationProgress?: {
+    phase: 'source' | 'match' | 'body'
+    completed: number
+    total: number
+    rows?: number
+  }
+  matchingOutputBytes?: number
+  previewId?: string
+  previewExpiresAt?: number
 }
 export const emptySummary = (): JobSummary => ({
   total: 0,

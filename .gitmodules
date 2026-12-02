@@ -1,0 +1,3 @@
+[submodule ".local-services/fastexcel"]
+	path = .local-services/fastexcel
+	url = https://github.com/ToucanToco/fastexcel.git

@@ -3,6 +3,7 @@ import * as path from 'path'
 import * as zlib from 'zlib'
 import { promisify } from 'util'
 import { StringDecoder } from 'string_decoder'
+import { pipeline, type Readable } from 'stream'
 import yauzl from 'yauzl'
 export {
   cleanTempDir,
@@ -48,11 +49,18 @@ function decodeFileName(entry: yauzl.Entry): string {
   return raw
 }
 
+export interface ExtractionOptions {
+  onProgress?: (fileName: string, bytesWritten: number) => void
+  /** 连续无磁盘写入的超时，慢速但仍在写入时不会超时。 */
+  idleTimeoutMs?: number
+}
+
 // 解压 .zip 文件
 export async function extractZip(
   zipPath: string,
   outputDir: string,
   filter?: (fileName: string) => boolean,
+  options: ExtractionOptions = {},
 ): Promise<string[]> {
   return new Promise((resolve, reject) => {
     const extractedFiles: string[] = []
@@ -61,64 +69,136 @@ export async function extractZip(
       fs.mkdirSync(outputDir, { recursive: true })
     }
 
-    // decodeStrings:false 绕过 yauzl 对绝对路径文件名的校验
-    yauzl.open(
-      zipPath,
-      { lazyEntries: true, decodeStrings: false },
-      (err, zipfile) => {
-        if (err || !zipfile) {
-          reject(err || new Error('无法打开ZIP文件'))
+    let settled = false
+    let currentFile = `正在打开 ${path.basename(zipPath)}`
+    let archive: yauzl.ZipFile | undefined
+    let completedBytes = 0
+    let lastBytes = 0
+    let lastWriteAt = Date.now()
+    let readStream: Readable | undefined
+    let writeStream: fs.WriteStream | undefined
+    const idleTimeoutMs = options.idleTimeoutMs ?? 10 * 60 * 1000
+    const bytesWritten = () => completedBytes + (writeStream?.bytesWritten ?? 0)
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      clearInterval(timer)
+      readStream?.destroy()
+      writeStream?.destroy()
+      archive?.close()
+      reject(
+        new Error(
+          `解压 ${path.basename(zipPath)} / ${currentFile} 失败：${error.message}`,
+        ),
+      )
+    }
+    const timer = setInterval(
+      () => {
+        const bytes = bytesWritten()
+        if (bytes !== lastBytes) {
+          lastBytes = bytes
+          lastWriteAt = Date.now()
+        } else if (Date.now() - lastWriteAt >= idleTimeoutMs) {
+          fail(
+            new Error(
+              '解压长时间没有写入，请检查磁盘空间、文件权限及磁盘读写状态',
+            ),
+          )
           return
         }
-
-        zipfile.readEntry()
-
-        zipfile.on('entry', (entry) => {
-          const fileName = decodeFileName(entry)
-
-          // 跳过目录
-          if (/\/$/.test(fileName)) {
-            zipfile.readEntry()
-            return
-          }
-
-          // 应用过滤器
-          if (filter && !filter(fileName)) {
-            zipfile.readEntry()
-            return
-          }
-
-          const outputPath = path.join(outputDir, path.basename(fileName))
-
-          zipfile.openReadStream(entry, (err, readStream) => {
-            if (err || !readStream) {
-              zipfile.readEntry()
-              return
-            }
-
-            const writeStream = fs.createWriteStream(outputPath)
-            readStream.pipe(writeStream)
-
-            writeStream.on('close', () => {
-              extractedFiles.push(outputPath)
-              zipfile.readEntry()
-            })
-
-            writeStream.on('error', () => {
-              zipfile.readEntry()
-            })
-          })
-        })
-
-        zipfile.on('end', () => {
-          resolve(extractedFiles)
-        })
-
-        zipfile.on('error', (err) => {
-          reject(err)
-        })
+        try {
+          options.onProgress?.(currentFile, bytes)
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)))
+        }
       },
+      Math.min(10000, idleTimeoutMs),
     )
+
+    // 打开 ZIP 的等待也必须计时，不能只在 open 回调之后检测停滞。
+    try {
+      yauzl.open(
+        zipPath,
+        { lazyEntries: true, decodeStrings: false },
+        (err, zipfile) => {
+          if (settled) {
+            zipfile?.close()
+            return
+          }
+          archive = zipfile
+          if (err || !zipfile) {
+            fail(err || new Error('无法打开ZIP文件'))
+            return
+          }
+          currentFile = `正在读取目录 ${path.basename(zipPath)}`
+          zipfile.on('entry', (entry) => {
+            if (settled) return
+            try {
+              const fileName = decodeFileName(entry)
+              currentFile = fileName
+
+              // 跳过目录
+              if (/\/$/.test(fileName)) {
+                zipfile.readEntry()
+                return
+              }
+
+              // 应用过滤器
+              if (filter && !filter(fileName)) {
+                zipfile.readEntry()
+                return
+              }
+
+              const outputPath = path.join(outputDir, path.basename(fileName))
+
+              zipfile.openReadStream(entry, (err, source) => {
+                if (settled) {
+                  source?.destroy()
+                  return
+                }
+                if (err || !source) {
+                  fail(err || new Error('无法读取 ZIP 条目'))
+                  return
+                }
+
+                readStream = source
+                writeStream = fs.createWriteStream(outputPath)
+                pipeline(source, writeStream, (error) => {
+                  if (error) {
+                    fail(error)
+                    return
+                  }
+                  if (settled) return
+                  completedBytes += writeStream?.bytesWritten ?? 0
+                  readStream = undefined
+                  writeStream = undefined
+                  lastWriteAt = Date.now()
+                  extractedFiles.push(outputPath)
+                  zipfile.readEntry()
+                })
+              })
+            } catch (error) {
+              fail(error instanceof Error ? error : new Error(String(error)))
+            }
+          })
+
+          zipfile.on('end', () => {
+            if (settled) return
+            settled = true
+            clearInterval(timer)
+            resolve(extractedFiles)
+          })
+
+          zipfile.on('error', fail)
+          zipfile.on('close', () => {
+            if (!settled) fail(new Error('ZIP 在解压完成前被关闭'))
+          })
+          zipfile.readEntry()
+        },
+      )
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error(String(error)))
+    }
   })
 }
 
@@ -127,11 +207,12 @@ export async function extractFile(
   filePath: string,
   outputDir: string,
   filter?: (fileName: string) => boolean,
+  options: ExtractionOptions = {},
 ): Promise<string[]> {
   const ext = path.extname(filePath).toLowerCase()
 
   if (ext === '.zip') {
-    return extractZip(filePath, outputDir, filter)
+    return extractZip(filePath, outputDir, filter, options)
   } else if (ext === '.gz') {
     const extracted = await extractGzip(
       filePath,
@@ -141,7 +222,7 @@ export async function extractFile(
     // 如果解压后仍然是压缩文件，递归解压
     const newExt = path.extname(extracted).toLowerCase()
     if (newExt === '.zip') {
-      return extractZip(extracted, outputDir, filter)
+      return extractZip(extracted, outputDir, filter, options)
     }
 
     return [extracted]
@@ -157,6 +238,7 @@ export async function extractFiles(
   outputDir: string,
   filter?: (fileName: string) => boolean,
   onProgress?: (current: number, total: number, fileName: string) => void,
+  options: ExtractionOptions = {},
 ): Promise<string[]> {
   const allExtracted: string[] = []
   const failedFiles: string[] = []
@@ -169,11 +251,13 @@ export async function extractFiles(
     }
 
     try {
-      const extracted = await extractFile(filePath, outputDir, filter)
+      const extracted = await extractFile(filePath, outputDir, filter, options)
       allExtracted.push(...extracted)
     } catch (error) {
       console.error(`解压文件失败 ${filePath}:`, error)
-      failedFiles.push(path.basename(filePath))
+      failedFiles.push(
+        `${path.basename(filePath)}：${error instanceof Error ? error.message : String(error)}`,
+      )
     }
   }
 
@@ -409,46 +493,87 @@ export async function patchMergedZipEOCD(
           )
         : Buffer.alloc(0)
 
+    const diskOffsets = [0]
+    for (const partSize of splitPartSizes) {
+      diskOffsets.push(diskOffsets[diskOffsets.length - 1] + partSize)
+    }
+    const diskBase = (disk: number) => {
+      if (splitPartSizes.length === 0) return 0
+      const base = diskOffsets[disk]
+      if (base === undefined)
+        throw new Error(`ZIP64 引用了不存在的分卷 ${disk}`)
+      return base
+    }
+
     // Determine the true CD offset (prefer Zip64 EOCD value when available)
     let cdOffset = origCdOffset
+    let cdDiskBase = zipDiskOffset
     let cdReadEnd = eocdFileOffset
+    let expectedEntries = entryCount
     if (eocdIdx >= 20 && searchBuf.readUInt32LE(eocdIdx - 20) === 0x07064b50) {
-      const zip64Offset = Number(searchBuf.readBigUInt64LE(eocdIdx - 20 + 8))
-      const z64buf = Buffer.alloc(8)
-      await fd2.read(z64buf, 0, 8, zip64Offset + 48)
-      cdOffset = Number(z64buf.readBigUInt64LE(0))
+      const locatorDisk = searchBuf.readUInt32LE(eocdIdx - 20 + 4)
+      const zip64Offset =
+        Number(searchBuf.readBigUInt64LE(eocdIdx - 20 + 8)) +
+        diskBase(locatorDisk)
+      if (
+        !Number.isSafeInteger(zip64Offset) ||
+        zip64Offset < 0 ||
+        zip64Offset + 56 > eocdFileOffset
+      ) {
+        throw new Error('ZIP64 结束记录偏移超出文件范围')
+      }
+      const z64buf = Buffer.alloc(56)
+      const { bytesRead } = await fd2.read(z64buf, 0, 56, zip64Offset)
+      if (bytesRead !== 56 || z64buf.readUInt32LE(0) !== 0x06064b50) {
+        throw new Error('ZIP64 结束记录无效')
+      }
+      cdOffset = Number(z64buf.readBigUInt64LE(48))
+      cdDiskBase = diskBase(z64buf.readUInt32LE(20))
+      expectedEntries = Number(z64buf.readBigUInt64LE(32))
       cdReadEnd = zip64Offset
     }
-    const adjustedCdOffset = cdOffset + zipDiskOffset
+    const adjustedCdOffset = cdOffset + cdDiskBase
+    if (
+      splitPartSizes.length > 0 &&
+      (!Number.isSafeInteger(adjustedCdOffset) ||
+        adjustedCdOffset < 0 ||
+        adjustedCdOffset > cdReadEnd)
+    ) {
+      throw new Error('ZIP 中央目录偏移超出文件范围')
+    }
 
     if (splitPartSizes.length > 0) {
       // --- Split archive: fix per-entry CD offsets + rewrite EOCD ---
-
-      // Build disk-number-to-cumulative-offset map
-      const diskOffsets = [0]
-      let cumSum = 0
-      for (const sz of splitPartSizes) {
-        cumSum += sz
-        diskOffsets.push(cumSum)
-      }
 
       // Read all CD entries
       const cdEntryBufs: Buffer[] = []
       let readOff = adjustedCdOffset
       while (readOff < cdReadEnd) {
         const hdr = Buffer.alloc(46)
-        await fd2.read(hdr, 0, 46, readOff)
-        if (hdr.readUInt32LE(0) !== 0x02014b50) break
+        const { bytesRead } = await fd2.read(hdr, 0, 46, readOff)
+        if (bytesRead !== 46 || hdr.readUInt32LE(0) !== 0x02014b50) {
+          throw new Error('ZIP 中央目录损坏或分卷缺失，无法读取条目')
+        }
 
         const nLen = hdr.readUInt16LE(28)
         const eLen = hdr.readUInt16LE(30)
         const cLen = hdr.readUInt16LE(32)
         const entrySize = 46 + nLen + eLen + cLen
+        if (readOff + entrySize > cdReadEnd) {
+          throw new Error('ZIP 中央目录条目不完整')
+        }
 
         const entryBuf = Buffer.alloc(entrySize)
-        await fd2.read(entryBuf, 0, entrySize, readOff)
+        const entryRead = await fd2.read(entryBuf, 0, entrySize, readOff)
+        if (entryRead.bytesRead !== entrySize)
+          throw new Error('ZIP 中央目录读取不完整')
         cdEntryBufs.push(entryBuf)
         readOff += entrySize
+      }
+      if (cdEntryBufs.length !== expectedEntries) {
+        throw new Error(
+          `ZIP 中央目录条目数不一致：预期 ${expectedEntries}，实际 ${cdEntryBufs.length}`,
+        )
       }
 
       // Adjust each entry's local file header offset
@@ -456,8 +581,7 @@ export async function patchMergedZipEOCD(
       for (const entry of cdEntryBufs) {
         const diskNum = entry.readUInt16LE(34)
         const relOff = entry.readUInt32LE(42)
-        const diskBase = diskNum < diskOffsets.length ? diskOffsets[diskNum] : 0
-        const absOff = diskBase + relOff
+        const absOff = diskBase(diskNum) + relOff
 
         entry.writeUInt16LE(0, 34) // zero disk number start
 

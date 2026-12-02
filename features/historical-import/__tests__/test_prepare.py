@@ -1,5 +1,6 @@
 """Integration fixtures stay under data/historical-import/validation for review."""
 import importlib.util
+from datetime import datetime
 import json
 import re
 import unittest
@@ -7,6 +8,7 @@ from unittest.mock import patch
 import zipfile
 import tarfile
 from pathlib import Path
+from threading import Event
 
 import duckdb
 import openpyxl
@@ -61,6 +63,88 @@ def fixture(name, metadata, body_numbers):
 
 
 class HistoryPrepareTests(unittest.TestCase):
+    def test_fast_excel_preserves_dates_cached_values_and_blank_row_positions(self):
+        root, _, _ = fixture("fast-excel", [], [])
+        path = root / "reader.xlsx"
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.title = "专利"
+        sheet.append(["公开号", "日期", "摘要", "序号", "计算结果"])
+        sheet.append(["CN1577321B", datetime(2020, 3, 5), "中文,\n摘要", 1, "=1+1"])
+        sheet.append([None] * 5)
+        sheet.append(["CN1577322B", datetime(2020, 3, 6), None, 3, None])
+        book.save(path)
+        cached_path = root / "cached.xlsx"
+        with zipfile.ZipFile(path) as original, zipfile.ZipFile(cached_path, "w") as cached:
+            for entry in original.infolist():
+                contents = original.read(entry)
+                if entry.filename == "xl/worksheets/sheet1.xml":
+                    contents = re.sub(rb"<f>1\+1</f><v(?:\s*/>|></v>)", b"<f>1+1</f><v>2</v>", contents)
+                cached.writestr(entry, contents)
+        with zipfile.ZipFile(cached_path) as cached:
+            self.assertIn(b"<f>1+1</f><v>2</v>", cached.read("xl/worksheets/sheet1.xml"))
+        book = openpyxl.load_workbook(cached_path, read_only=True, data_only=True)
+        try:
+            _, headers, original_rows = prepare.read_excel_header(book, cached_path, "专利")
+            rows = prepare.read_excel_data(cached_path, "专利", headers, original_rows)
+            self.assertIsNot(rows, original_rows)
+            self.assertEqual(list(rows), [tuple(row) + (None,) * (len(headers) - len(row)) for row in original_rows])
+        finally:
+            book.close()
+
+    def test_fast_excel_does_not_coerce_mixed_application_ids_to_text(self):
+        root, _, _ = fixture("fast-excel-mixed", [], [])
+        path = root / "reader.xlsx"
+        book = openpyxl.Workbook()
+        book.active.append(["公开号", "申请号"])
+        book.active.append(["CN1577321B", "200410058724"])
+        book.active.append(["CN1577322B", 200410058725])
+        book.save(path)
+        book.close()
+        fallback = iter(())
+        self.assertIs(prepare.read_excel_data(path, "Sheet", ["公开号", "申请号"], fallback), fallback)
+
+    def test_excel_scan_resumes_with_prior_rows_and_errors(self):
+        root, config, output = fixture("paused-excel-scan", [], [])
+        sources = root / "workbooks"
+        sources.mkdir()
+        for filename, numbers in [("01.xlsx", [1, 2]), ("02.xlsx", range(3, 1240))]:
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.append(["pub", "title", "date"])
+            for number in numbers:
+                sheet.append([f"CN{100000000 + number}B", f"文献 {number}", "2021-01-01"])
+            if filename == "01.xlsx":
+                sheet.append(["invalid", "无效公开号", "2021-01-01"])
+            book.save(sources / filename)
+            book.close()
+        config.update(stage="metadata", excelPath=str(sources), limit=0)
+        stopped = Event()
+
+        def pause_after_progress(message, **details):
+            if details.get("scannedRows") == 1000:
+                stopped.set()
+
+        with patch.object(prepare, "progress", side_effect=pause_after_progress):
+            with self.assertRaises(prepare.ExcelScanStopped):
+                prepare.prepare(config, output, stopped)
+
+        stopped.clear()
+        load_workbook = openpyxl.load_workbook
+        with patch.object(prepare.openpyxl, "load_workbook", wraps=load_workbook) as opened:
+            prepare.prepare(config, output, stopped)
+            self.assertEqual([call.args[0].name for call in opened.call_args_list], ["02.xlsx"])
+
+        records = [json.loads(line) for line in (output / "records.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([record["publication"] for record in records],
+                         [f"CN{100000000 + number}B" for number in range(1, 1240)])
+        errors = (output / "source-errors.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(error)["row"] for error in errors], [4])
+
+        (sources / "01.xlsx").touch()
+        with self.assertRaisesRegex(prepare.ExcelSourceError, "来源文件已变化"):
+            prepare.prepare(config, output, stopped)
+
     def test_utility_model_full_pipeline_keeps_kind_and_exact_key(self):
         for kind in ['U', 'Y']:
             number = 'CN201234567' + kind
@@ -164,6 +248,27 @@ class HistoryPrepareTests(unittest.TestCase):
         self.assertEqual(record['status'], 'ready')
         self.assertIn('CN1577321B', record['description'])
         self.assertEqual(record['claims'], '')
+
+    def test_shared_parquet_prepares_both_text_columns(self):
+        root, config, output = self.stage_fixture('stage-shared-text')
+        source = root / 'combined.parquet'
+        with duckdb.connect() as engine:
+            engine.sql('SELECT \'CN1577321B\' AS pub, \'说明书内容\' AS description, \'权利要求内容\' AS "权利要求书"').write_parquet(str(source))
+        config.update(stage='text', excelPath='', descriptionPath=str(source), claimsPath=str(source),
+                      descriptionText='description', claimsText='权利要求', pdfPath='')
+        sources = prepare.inspect(config)
+        self.assertEqual(list(sources), ['textPath'])
+        self.assertEqual(sources['textPath']['samples'][0]['columns'], ['pub', 'description', '权利要求书'])
+        prepare.requested_numbers(config, output)
+        self.assertEqual(json.loads((output / 'requested.jsonl').read_text()), 'CN1577321B')
+        prepare.prepare(config, output)
+        record = json.loads((output / 'records.jsonl').read_text(encoding='utf-8'))
+        self.assertEqual(record['status'], 'ready')
+        self.assertEqual(record['description'], '说明书内容')
+        self.assertEqual(record['claims'], '权利要求内容')
+        config['claimsText'] = '不存在的列'
+        with self.assertRaisesRegex(prepare.ParquetSourceError, 'combined.parquet.*不存在的列'):
+            prepare.requested_numbers(config, output)
 
     def test_archive_unpacked_before_image_extraction(self):
         root, config, output = self.stage_fixture('stage-zip')

@@ -145,9 +145,14 @@ export async function publishMetadataBatch(
       // Existing grants can become complete after metadata is filled. Keep the established
       // per-application cleanup transaction for these uncommon cases (including matching A).
       const grants = await client.query(
-        `SELECT 1 FROM cnipa.patent WHERE
-        (${applicationSql})=ANY($1::text[]) AND kind ~ '^[ABC]' AND kind ~ '^[BC]'
-        AND description IS NOT NULL AND claims IS NOT NULL LIMIT 1`,
+        `SELECT 1 FROM unnest($1::text[]) AS input(application)
+        CROSS JOIN LATERAL (
+          SELECT 1 FROM cnipa.patent
+          WHERE (${applicationSql})=input.application
+            AND kind ~ '^[ABC]' AND kind ~ '^[BC]'
+            AND description IS NOT NULL AND claims IS NOT NULL
+          LIMIT 1
+        ) AS grant_match LIMIT 1`,
         [[...keys]],
       )
       if (grants.rowCount) throw new IndividualMetadataRequired()
@@ -231,13 +236,19 @@ export async function publishMetadataBatch(
         await client.query(`INSERT INTO cnipa.${table}(patent_id,name)
           SELECT (t.data->>'id')::uuid,n.name FROM history_metadata_input t
           CROSS JOIN LATERAL jsonb_array_elements_text(t.data->'${field}') n(name)
-          WHERE NOT EXISTS(SELECT 1 FROM cnipa.${table} e
-            WHERE e.patent_id=(t.data->>'id')::uuid AND e.name=n.name)`)
+          LEFT JOIN LATERAL (
+            SELECT 1 AS found FROM cnipa.${table} e
+            WHERE e.patent_id=(t.data->>'id')::uuid AND e.name=n.name LIMIT 1
+          ) existing ON true
+          WHERE existing.found IS NULL`)
       await client.query(`INSERT INTO cnipa.patent_ipc(patent_id,ipc_code,code_norm)
         SELECT (t.data->>'id')::uuid,c->>'code',c->>'norm' FROM history_metadata_input t
         CROSS JOIN LATERAL jsonb_array_elements(t.data->'codes') c
-        WHERE NOT EXISTS(SELECT 1 FROM cnipa.patent_ipc e
-          WHERE e.patent_id=(t.data->>'id')::uuid AND e.code_norm=c->>'norm')`)
+        LEFT JOIN LATERAL (
+          SELECT 1 AS found FROM cnipa.patent_ipc e
+          WHERE e.patent_id=(t.data->>'id')::uuid AND e.code_norm=c->>'norm' LIMIT 1
+        ) existing ON true
+        WHERE existing.found IS NULL`)
       await client.query(
         `INSERT INTO cnipa.history_import_source
         (patent_id,job_id,announcement_batch,publication,metadata,source_file,fingerprint)
