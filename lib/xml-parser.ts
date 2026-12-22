@@ -485,8 +485,8 @@ function extractCitations(root: unknown): ParsedCitation[] {
 // 判断权利要求是否为独立权利要求
 // CNIPA XML 无显式属性标识,通过文本启发式判断:
 // 含"如权利要求N所述"或"根据权利要求N所述"即为从属,否则为独立
-function isIndependentClaim(text: string): boolean {
-  return !/(?:如|根据)权利要求\s*\d+/.test(text)
+export function isIndependentClaim(text: string): boolean {
+  return !/(?:如|根据)\s*权利要求\s*[0-9０-９]+/.test(text)
 }
 
 // 提取结构化权利要求
@@ -557,7 +557,7 @@ function extractParagraphsUnder(section: unknown, ordered?: unknown): string[] {
 
 // 从 Disclosure(发明内容)文本中拆分技术问题/技术方案/有益效果
 // CNIPA V2.2.1 schema 下这三类信息以 Paragraphs 平铺,靠段落文本语义切分
-function splitDisclosureSections(paragraphs: string[]): {
+export function splitDisclosureSections(paragraphs: string[]): {
   technical_problem?: string
   technical_solution?: string
   beneficial_effect?: string
@@ -649,7 +649,7 @@ function splitDisclosureSections(paragraphs: string[]): {
 
 // 从说明书中提取提及文献(非审查引证的参考文献)
 // 通常出现在 BackgroundArt 背景技术段落,正则匹配"申请号XXX"、"CNXXXXXXX"、"专利号XXX"等模式
-function extractReferencedDocuments(
+export function extractReferencedDocuments(
   backgroundArt?: string,
   disclosure?: string,
 ): string[] {

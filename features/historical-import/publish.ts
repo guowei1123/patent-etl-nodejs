@@ -16,6 +16,7 @@ import type { putPatentImage } from '../../lib/oss-client.ts'
 import { publishImages } from './images.ts'
 import { applicationKey, applicationSql } from './identity.ts'
 import { writeMetadataRelations } from './metadata-relations.ts'
+import { historicalClaims, historicalDescription, writeHistoricalClaims } from './structured-text.ts'
 export { applicationSql } from './identity.ts'
 
 function optionalApplication(value?: string | null) {
@@ -165,6 +166,7 @@ export async function publishRecord(
           : null,
         description: text ? record.description : '',
         claims: text ? record.claims : '',
+        textFormat: text ? 'structured-v1' : undefined,
         pdfHash: manifest?.pdf_hash || null,
         imageStorageLayout: images ? 'batch-number-image-v1' : null,
         images:
@@ -302,6 +304,9 @@ export async function publishRecord(
               : 'invention',
         ],
       )
+    const description = text && record.description
+      ? JSON.stringify(historicalDescription(record.description)) : null
+    const claims = text && record.claims ? JSON.stringify(record.claims) : null
     let id = old.rows[0]?.id
     const isNewPatent = !id
     if (!id) {
@@ -316,10 +321,8 @@ export async function publishRecord(
           record.application || null,
           record.title || null,
           record.abstract || null,
-          text && record.description
-            ? JSON.stringify({ embodiment: record.description })
-            : null,
-          text && record.claims ? JSON.stringify(record.claims) : null,
+          description,
+          claims,
           batch,
           record.source,
           record.grant || null,
@@ -346,10 +349,8 @@ export async function publishRecord(
           id,
           record.title,
           record.abstract,
-          text && record.description
-            ? JSON.stringify({ embodiment: record.description })
-            : null,
-          text && record.claims ? JSON.stringify(record.claims) : null,
+          description,
+          claims,
           record.application,
           record.date,
           record.grant,
@@ -359,18 +360,16 @@ export async function publishRecord(
         ],
       )
     }
-    if (text && !metadata)
+    if (text && !metadata && !isNewPatent)
       await client.query(
         `UPDATE cnipa.patent SET
       description=COALESCE($2::jsonb,description),claims=COALESCE($3::jsonb,claims),updated_at=now() WHERE id=$1`,
-        [
-          id,
-          record.description
-            ? JSON.stringify({ embodiment: record.description })
-            : null,
-          record.claims ? JSON.stringify(record.claims) : null,
-        ],
+        [id, description, claims],
       )
+    if (claims) {
+      const rows = historicalClaims(record.claims)
+      if (rows.length || !isNewPatent) await writeHistoricalClaims(client, id!, rows)
+    }
     if (metadata) await writeMetadataRelations(client, id!, record, isNewPatent)
     if (manifest) {
       await publishImages(

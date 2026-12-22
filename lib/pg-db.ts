@@ -1607,7 +1607,8 @@ function rowToPatent(row: Record<string, unknown>): Patent {
     examiners: (row.examiners as string[]) || [],
     assignees: (row.assignees as PatentApplicantRow[]) || [],
     ipc_codes: (row.ipc_codes as string[]) || [],
-    claims_structured: (row.claims_structured as PatentClaimRow[]) || [],
+    claims_structured: ((row.claims_structured as PatentClaimRow[]) || [])
+      .sort((a, b) => a.claim_num - b.claim_num),
   }
 }
 

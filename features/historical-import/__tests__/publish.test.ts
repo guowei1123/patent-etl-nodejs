@@ -62,6 +62,21 @@ function database(failInsert = false, granted = false) {
   }
 }
 describe('历史专利版本发布', () => {
+  it('正文和权项明细在同一事务写入，使用主表返回的 UUID', async () => {
+    const db = database()
+    const claims = '1.一种装置。\n2.如权利要求1所述的装置。'
+    await publishRecord(db.pool, {
+      ...record(), claims, description: '技术领域\n电池\n具体实施方式\n第一实施例',
+    }, { ...config, stage: 'text' }, 'job', vi.fn())
+    const main = db.calls.find(c => c.sql.startsWith('INSERT INTO cnipa.patent\n'))!
+    expect(JSON.parse(String(main.values![6]))).toEqual({ technical_field: '电池', embodiment: '第一实施例' })
+    expect(JSON.parse(String(main.values![7]))).toBe(claims)
+    const index = db.calls.findIndex(c => c.sql.includes('INSERT INTO cnipa.patent_claim'))
+    expect(index).toBeGreaterThan(0)
+    expect(db.calls[index].values![0]).toBe('grant')
+    expect(JSON.parse(String(db.calls[index].values![1]))).toHaveLength(2)
+    expect(db.calls.findIndex(c => c.sql === 'COMMIT')).toBeGreaterThan(index)
+  })
   it('批量导入不再逐件扫描公告批次，提交后才登记待汇总批次', async () => {
     const db = database()
     const batches = new Set<string>()

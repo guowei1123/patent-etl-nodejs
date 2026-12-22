@@ -12,6 +12,14 @@ export type DownloadStats = {
 
 export type Cooldown = { until:number; strikes:number; intervalSeconds:number }
 
+const recoverySteps=[20,15,10,5,3,2,1]
+
+function nextInterval(seconds:number) {
+  if(seconds>20) return Math.max(20,seconds-5)
+  // Historical cooldowns and custom intervals can fall between two steps.
+  return recoverySteps.find(step=>step<seconds) ?? seconds
+}
+
 export function wasRateLimited(record?:{status:string;error?:string;error_code?:string}) {
   return record?.status==='rate_limited' || record?.error_code==='rate_limited' ||
     record?.error==='Google Patents 返回请求过于频繁，请稍后重试'
@@ -22,11 +30,9 @@ export class DownloadPacer {
   private lastStart?:number
   private strikes=0
   private successes=0
-  private readonly floor:number
   readonly stats:DownloadStats
 
   constructor(private readonly initial:number) {
-    this.floor=Math.min(initial,Math.max(1,initial/2))
     this.stats={intervalSeconds:initial,cooldownUntil:0,limited:0,downloaded:0,cached:0,waiting:0,extracting:0,updating:0}
   }
 
@@ -55,7 +61,7 @@ export class DownloadPacer {
     this.strikes=0
     this.stats.downloaded++
     if(++this.successes>=10) {
-      this.stats.intervalSeconds=Math.max(this.floor,Math.floor(this.stats.intervalSeconds*9)/10)
+      this.stats.intervalSeconds=nextInterval(this.stats.intervalSeconds)
       this.successes=0
     }
   }

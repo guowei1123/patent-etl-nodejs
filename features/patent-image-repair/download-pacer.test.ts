@@ -2,18 +2,25 @@ import { describe, expect, it, vi } from 'vitest'
 import { DownloadPacer, wasRateLimited } from './download-pacer'
 
 describe('Google 下载调度',()=>{
-  it('每连续成功 10 件缩短约 10%，达到下限后遇到限流只加 5 秒',()=>{
-    const pacer=new DownloadPacer(5)
-    for(let i=0;i<9;i++) pacer.finish(true)
-    expect(pacer.stats.intervalSeconds).toBe(5)
-    pacer.finish(true)
-    expect(pacer.stats.intervalSeconds).toBe(4.5)
+  it('每连续成功 10 件降一档，降至 1 秒后保持，限流仍增加 5 秒',()=>{
+    const pacer=new DownloadPacer(20)
+    for(const next of [15,10,5,3,2,1,1]) {
+      const previous=pacer.stats.intervalSeconds
+      for(let i=0;i<9;i++) pacer.finish(true)
+      expect(pacer.stats.intervalSeconds).toBe(previous)
+      pacer.finish(true)
+      expect(pacer.stats.intervalSeconds).toBe(next)
+    }
+    expect(pacer.limit('CN1234567B').intervalSeconds).toBe(6)
     for(let i=0;i<10;i++) pacer.finish(true)
-    expect(pacer.stats.intervalSeconds).toBe(4)
-    for(let i=0;i<100;i++) pacer.finish(true)
-    expect(pacer.stats.intervalSeconds).toBe(2.5)
-    pacer.limit('CN1234567B')
-    expect(pacer.stats.intervalSeconds).toBe(7.5)
+    expect(pacer.stats.intervalSeconds).toBe(5)
+  })
+
+  it.each([[30,25],[23,20],[18,15],[16.2,15],[8,5],[2.5,2]])('从历史间隔 %s 秒恢复至 %s 秒', (current,next)=>{
+    const pacer=new DownloadPacer(1)
+    pacer.restore({until:0,strikes:1,intervalSeconds:current})
+    for(let i=0;i<10;i++) pacer.finish(true)
+    expect(pacer.stats.intervalSeconds).toBe(next)
   })
 
   it('限流每次增加 5 秒，恢复历史间隔后仍按当前间隔增加，最多 60 秒',()=>{
@@ -25,8 +32,8 @@ describe('Google 下载调度',()=>{
     resumed.restore(saved)
     expect(resumed.limit('CN1234567B').intervalSeconds).toBe(20)
     for(let i=0;i<10;i++) resumed.finish(true)
-    expect(resumed.stats.intervalSeconds).toBe(18)
-    expect(resumed.limit('CN1234567B').intervalSeconds).toBe(23)
+    expect(resumed.stats.intervalSeconds).toBe(15)
+    expect(resumed.limit('CN1234567B').intervalSeconds).toBe(20)
     for(let i=0;i<10;i++) resumed.limit('CN1234567B')
     expect(resumed.stats.intervalSeconds).toBe(60)
   })
@@ -41,7 +48,7 @@ describe('Google 下载调度',()=>{
     for(let i=0;i<9;i++) pacer.finish(true)
     expect(pacer.stats.intervalSeconds).toBe(10)
     pacer.finish(true)
-    expect(pacer.stats.intervalSeconds).toBe(9)
+    expect(pacer.stats.intervalSeconds).toBe(5)
   })
 
   it('逐级退避，尊重更长的 Retry-After，恢复成功后重置',async()=>{

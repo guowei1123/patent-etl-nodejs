@@ -256,9 +256,13 @@ export async function merge(db, staging, apply) {
             return `(${field} IS NULL OR ${field} IN ('null','{}','[]','""'))`
           return `${field} IS NULL`
         }
+        const claimsColumn = core.find(c => c.column_name === 'claims')
         const updates = core.map((c) => {
           const field = quote(c.column_name)
-          return `${field}=CASE WHEN ${absent(c, 'p')} AND NOT (${absent(c, 's')}) THEN s.${field} ELSE p.${field} END`
+          const compatible = claimsColumn && ['claim_count', 'independent_claim_count'].includes(c.column_name)
+            ? ` AND (${absent(claimsColumn, 'p')} OR p.claims IS NOT DISTINCT FROM s.claims)`
+            : ''
+          return `${field}=CASE WHEN ${absent(c, 'p')} AND NOT (${absent(c, 's')})${compatible} THEN s.${field} ELSE p.${field} END`
         })
         await db.query(`UPDATE cnipa.patent p SET ${updates.join(', ')}
       FROM ${staging}.patent s JOIN migration_map m ON m.old_id=s.id AND NOT m.is_new
@@ -270,7 +274,7 @@ export async function merge(db, staging, apply) {
               : ''
           const dest = quote(table)
           // 批次图保留原策略。历史 PDF 按目标专利、资产及用途逐张补齐。
-          const condition = table === 'patent_image'
+          let condition = table === 'patent_image'
             ? `WHERE NOT EXISTS (
                 SELECT FROM cnipa.patent_image t WHERE t.patent_id=m.new_id
                 AND (s.source_section IS DISTINCT FROM 'PDF-history' OR (
@@ -280,6 +284,10 @@ export async function merge(db, staging, apply) {
             : table.startsWith('history_import_')
               ? ''
               : `WHERE m.is_new OR NOT EXISTS (SELECT FROM cnipa.${dest} t WHERE t.patent_id=m.new_id)`
+          // 不把另一版本的权项明细挂到目标库已保留的全文上。
+          if (table === 'patent_claim' && claimsColumn)
+            condition += ` AND EXISTS (SELECT FROM ${staging}.patent src JOIN cnipa.patent dst ON dst.id=m.new_id
+              WHERE src.id=m.old_id AND src.claims IS NOT DISTINCT FROM dst.claims)`
           await copy(
             table,
             'cnipa',

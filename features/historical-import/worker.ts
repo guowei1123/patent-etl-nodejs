@@ -347,6 +347,7 @@ try {
           '基础信息正在更新，请重新预览后重试',
           '公告日期超出原预览范围，请重新生成预览',
           '公开号与种类码不一致',
+          '权利要求编号无法确认，已保留原明细，请核对来源',
         ])
         record.reasons.push(
           error instanceof Error && safeErrors.has(error.message)
