@@ -12,7 +12,7 @@ vi.mock('node:fs/promises',()=>({
     return encoding ? data.toString('utf8') : data
   }),
 }))
-vi.mock('../../../lib/oss-client.ts',()=>({
+vi.mock('../../../lib/repair-oss-client.ts',()=>({
   getPatentImage:vi.fn(async (key:string)=>{
     const content=mocks.objects.get(key.toLowerCase())
     if (!content) throw Object.assign(new Error('missing'),{code:'NoSuchKey'})

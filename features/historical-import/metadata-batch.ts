@@ -4,6 +4,7 @@ import { pipeline } from 'node:stream/promises'
 import type pg from 'pg'
 import { from } from 'pg-copy-streams'
 import { applicationKey, applicationSql } from './identity.ts'
+import { completeSql } from './publish.ts'
 import {
   announcementBatch,
   type ImportRecord,
@@ -60,7 +61,7 @@ function split(value: string) {
   ]
 }
 
-/** One bounded transaction. Any ambiguity rolls it back before the caller isolates rows. */
+/** Resolve independent rows in one transaction. Return null for rows that need the individual publisher. */
 export async function publishMetadataBatch(
   pool: pg.Pool,
   records: ImportRecord[],
@@ -108,8 +109,10 @@ export async function publishMetadataBatch(
         batch_id: string | null
         ftp_folder: string | null
         fingerprint: string | null
+        has_text: boolean
       }>(`SELECT t.data->>'publication' AS publication,p.id,p.app_number,p.pub_date,p.title,
-      p.batch_id,b.ftp_folder,h.fingerprint FROM history_metadata_input t
+      p.batch_id,b.ftp_folder,h.fingerprint,(p.description IS NOT NULL AND p.claims IS NOT NULL) AS has_text
+      FROM history_metadata_input t
       JOIN cnipa.patent p ON p.doc_number=ANY(ARRAY[t.data->>'digits',
         'CN'||(t.data->>'digits'),t.data->>'publication']) AND p.kind=t.data->>'kind'
         AND COALESCE(p.pub_country,'CN')='CN'
@@ -141,43 +144,60 @@ export async function publishMetadataBatch(
       )
     )
       throw new IndividualMetadataRequired()
-    if (config.cleanupApplications && keys.size) {
-      // Existing grants can become complete after metadata is filled. Keep the established
-      // per-application cleanup transaction for these uncommon cases (including matching A).
-      const grants = await client.query(
-        `SELECT 1 FROM unnest($1::text[]) AS input(application)
-        CROSS JOIN LATERAL (
-          SELECT 1 FROM cnipa.patent
-          WHERE (${applicationSql})=input.application
-            AND kind ~ '^[ABC]' AND kind ~ '^[BC]'
-            AND description IS NOT NULL AND claims IS NOT NULL
-          LIMIT 1
-        ) AS grant_match LIMIT 1`,
-        [[...keys]],
-      )
-      if (grants.rowCount) throw new IndividualMetadataRequired()
+    const byPublication = new Map<string, (typeof old.rows)[number]>()
+    for (const row of old.rows) {
+      if (byPublication.has(row.publication)) throw new IndividualMetadataRequired()
+      byPublication.set(row.publication, row)
     }
-    const plans: Record<string, unknown>[] = []
-    const results = records.map((r, index) => {
-      const matches = old.rows.filter((p) => p.publication === r.publication)
-      if (matches.length > 1) throw new IndividualMetadataRequired()
-      const p = matches[0]
-      if (
-        p?.app_number &&
-        r.application &&
-        applicationKey(p.app_number) !== inputs[index].application
-      )
+    const applicationCounts = new Map<string, number>()
+    const candidates = records.map((record, index) => {
+      const input = inputs[index]
+      const stored = byPublication.get(record.publication)
+      const storedApplication = stored?.app_number ? applicationKey(stored.app_number) : ''
+      if (storedApplication && input.application && storedApplication !== input.application)
         throw new IndividualMetadataRequired()
       const date =
-        r.date ||
-        (p?.pub_date || '').replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
+        record.date ||
+        (stored?.pub_date || '').replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
       if (config.beforeDate && date && date >= config.beforeDate)
         throw new IndividualMetadataRequired()
-      const batch = date ? announcementBatch(date, r.kind) : null
-      r.metadataPending =
-        !(r.application || p?.app_number) || !date || !(r.title || p?.title)
+      const application = input.application || storedApplication
+      if (application) applicationCounts.set(application, (applicationCounts.get(application) ?? 0) + 1)
+      return { record, input, stored, date, application }
+    })
+    const completeGrants = new Set<string>()
+    if (config.cleanupApplications) {
+      const applications = candidates
+        .filter(({ record, application }) => record.kind.startsWith('A') && applicationCounts.get(application) === 1)
+        .map(({ application }) => application)
+      if (applications.length) {
+        const grants = await client.query<{ application: string }>(
+          `SELECT input.application FROM unnest($1::text[]) AS input(application)
+          CROSS JOIN LATERAL (
+            SELECT 1 FROM cnipa.patent p WHERE (${applicationSql})=input.application
+              AND p.kind ~ '^[ABC]' AND p.kind ~ '^[BC]' AND ${completeSql}
+            LIMIT 1
+          ) AS grant_match`,
+          [applications],
+        )
+        for (const grant of grants.rows) completeGrants.add(grant.application)
+      }
+    }
+    const plans: Record<string, unknown>[] = []
+    const results = candidates.map(({ record: r, input, stored: p, date, application }) => {
+      // A write or cleanup could change a later version of the same application.
+      const checkCleanup = config.cleanupApplications && application && /^[ABC]/.test(r.kind)
+      if (checkCleanup && (applicationCounts.get(application) ?? 0) > 1) return null
+      r.metadataPending = !application || !date || !(r.title || p?.title)
       const fingerprint = metadataFingerprint(r, config.cleanupApplications)
       if (p?.fingerprint === fingerprint) return { skipped: true, removed: 0 }
+      if (checkCleanup) {
+        if (r.kind.startsWith('A') && completeGrants.has(application))
+          return p ? null : { skipped: true, removed: 0 }
+        // Metadata can make the grant complete, including by supplying its missing application number.
+        if (/^[BC]/.test(r.kind) && p?.has_text) return null
+      }
+      const batch = date ? announcementBatch(date, r.kind) : null
       for (const b of [batch, p?.batch_id]) if (b) batches.add(b)
       const ipc = new Map<string, string>()
       for (const c of split(r.ipc)) {
@@ -187,7 +207,7 @@ export async function publishMetadataBatch(
       plans.push({
         ...r,
         id: p?.id || randomUUID(),
-        digits: inputs[index].digits,
+        digits: input.digits,
         batch,
         isNew: !p,
         preserveBatch: !!p?.ftp_folder,

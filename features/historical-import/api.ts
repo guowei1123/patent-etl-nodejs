@@ -124,7 +124,10 @@ export async function historyGET(request: NextRequest) {
 
 export async function historyPOST(request: NextRequest) {
   const origin = request.headers.get('origin')
-  if (origin && origin !== request.nextUrl.origin)
+  // Next.js can normalize the internal URL to localhost even when the browser
+  // sent the request to 127.0.0.1. Match the host of the actual HTTP request.
+  const host = request.headers.get('host') ?? request.nextUrl.host
+  if (origin && origin !== `${request.nextUrl.protocol}//${host}`)
     return NextResponse.json(
       { success: false, error: '请从当前工作台发起操作' },
       { status: 403 },

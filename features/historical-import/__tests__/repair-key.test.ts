@@ -26,9 +26,9 @@ describe('修复图片存储路径', () => {
     expect([meta.width,meta.height]).toEqual([20,10])
     expect(jpeg.hash).toBe(createHash('sha256').update(jpeg.content).digest('hex'))
   })
-  it('彩色图片转换为 JPEG 后保留颜色', async () => {
+  it.each([true,false])('彩色图片转换为 JPEG 后保留颜色，批量模式 %s', async fast => {
     const png=await sharp({create:{width:24,height:24,channels:3,background:{r:220,g:20,b:30}}}).png().toBuffer()
-    const jpeg=await encodeRepairJpeg(png)
+    const jpeg=await encodeRepairJpeg(png,fast)
     const pixels=await sharp(jpeg.content).removeAlpha().raw().toBuffer()
     expect(pixels[0]).toBeGreaterThan(pixels[1]+100)
     expect(pixels[0]).toBeGreaterThan(pixels[2]+100)

@@ -144,6 +144,28 @@ def body_regions(page, clip, reader):
     return output
 
 
+def drawing_ocr(reader, gray):
+    profile = getattr(reader, 'profile', None)
+    if profile is not None:
+        profile['ocr_calls'] = profile.get('ocr_calls', 0) + 1
+    return reader.ensure_engine()(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+
+
+def single_caption_complete(ink, clip, sx, sy, embedded, captions, caption_boxes):
+    """Skip page OCR only when one image and its text caption explain the visible ink."""
+    if len(embedded) != 1 or len(captions) != 1:
+        return False
+    image, label = embedded[0], caption_boxes[captions[0]]
+    if label.y0 < image.y1 - 2 or not image.x0 <= (label.x0 + label.x1) / 2 <= image.x1:
+        return False
+    remaining = ink.copy()
+    for rect in (image, label):
+        x, y = int((rect.x0-clip.x0)*sx), int((rect.y0-clip.y0)*sy)
+        right, bottom = int((rect.x1-clip.x0)*sx), int((rect.y1-clip.y0)*sy)
+        remaining[max(0,y-3):bottom+4, max(0,x-3):right+4] = False
+    return not remaining.any()
+
+
 def drawing_regions(page, reader):
     """Associate complete graphical bodies with captions before choosing crop bounds."""
     clip = body_clip(page)
@@ -167,13 +189,17 @@ def drawing_regions(page, reader):
                 return
             captions.append(point)
             caption_boxes[point] = rectangle
-    for block in page.get_text('dict', clip=clip)['blocks']:
+    for block in page.get_text('dict', clip=clip, flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)['blocks']:
         for line in block.get('lines', []):
             caption(pymupdf.Rect(line['bbox']), ''.join(span['text'] for span in line['spans']))
     # A partial text layer must not prevent OCR from finding the remaining names.
-    expected = len(embedded_regions(page,clip))
-    if reader.ocr_enabled and len({item[2] for item in captions}) < max(2,expected):
-        result = reader.ensure_engine()(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+    embedded = embedded_regions(page,clip)
+    need_ocr = len({item[2] for item in captions}) < max(2,len(embedded))
+    if (reader.ocr_enabled and need_ocr and getattr(reader, 'fast_drawing', False)
+            and single_caption_complete(ink, clip, sx, sy, embedded, captions, caption_boxes)):
+        need_ocr = False
+    if reader.ocr_enabled and need_ocr:
+        result = drawing_ocr(reader, gray)
         cached_boxes = []
         for box, text in zip(result.boxes if result.boxes is not None else [], result.txts or []):
             x0,y0 = box.min(axis=0)
@@ -278,7 +304,7 @@ def clean_drawing_image(page, rectangle, pix, reader, *, allow_reuse=True):
     sx, sy = pix.width / rectangle.width, pix.height / rectangle.height
     pattern = re.compile(r'^(?:图|圖|Fig\.?|Figure)\s*\d+\s*(?:[（(]?[a-zA-Z][）)]?)?$', re.I)
     boxes = []
-    for block in page.get_text('dict', clip=rectangle)['blocks']:
+    for block in page.get_text('dict', clip=rectangle, flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)['blocks']:
         for line in block.get('lines', []):
             text = ''.join(span['text'] for span in line['spans']).strip()
             if pattern.fullmatch(text):
@@ -294,8 +320,8 @@ def clean_drawing_image(page, rectangle, pix, reader, *, allow_reuse=True):
                                (r.x1-rectangle.x0)*sx, (r.y1-rectangle.y0)*sy))
     if reader.ocr_enabled and reused:
         boxes.extend(reused)
-    elif reader.ocr_enabled:
-        result = reader.ensure_engine()(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+    elif reader.ocr_enabled and not (allow_reuse and boxes and getattr(reader, 'fast_drawing', False)):
+        result = drawing_ocr(reader, gray)
         for box, text in zip(result.boxes if result.boxes is not None else [], result.txts or []):
             if pattern.fullmatch(text.strip()):
                 x0,y0 = box.min(axis=0)
@@ -307,15 +333,17 @@ def clean_drawing_image(page, rectangle, pix, reader, *, allow_reuse=True):
         xslice = slice(max(0,int(x0)-pad), min(pix.width,int(x1)+pad+1))
         gray[yslice, xslice] = 255
         pixels[yslice, xslice] = 255
-    ink = gray < 210 if pixels.ndim == 2 else np.min(pixels, axis=2) < 210
-    ys,xs = np.where(ink)
-    if not len(xs):
+    # A colored stroke is ink whenever any channel is below 210.
+    ink = cv2.compare(gray, 210, cv2.CMP_LT) if pixels.ndim == 2 else cv2.bitwise_not(
+        cv2.inRange(pixels, (210, 210, 210), (255, 255, 255)))
+    x, y, width, height = cv2.boundingRect(ink)
+    if not width:
         if reused:
             return clean_drawing_image(page, rectangle, pix, reader, allow_reuse=False)
         raise ValueError('删除图号后未检测到图形，请人工核对')
     margin = max(8, round(pix.xres * .04))
-    return pixels[max(0,ys.min()-margin):min(pix.height,ys.max()+margin+1),
-                  max(0,xs.min()-margin):min(pix.width,xs.max()+margin+1)]
+    return pixels[max(0,y-margin):min(pix.height,y+height+margin),
+                  max(0,x-margin):min(pix.width,x+width+margin)]
 
 
 def extract_figures(doc, drawing_pages, directory, number, args, reader, headers=None, drawing_only=False):

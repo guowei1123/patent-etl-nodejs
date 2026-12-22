@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type pg from 'pg'
-import { getPatentImage, removePatentImage } from '../../../lib/oss-client.ts'
+import { getPatentImage, removePatentImage } from '../../../lib/repair-oss-client.ts'
 import { parsePublicationNumber } from './historical-pdf.ts'
 import { monitorRepairConnection } from './repair-transaction.ts'
 

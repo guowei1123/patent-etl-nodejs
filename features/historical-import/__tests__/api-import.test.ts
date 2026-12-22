@@ -27,11 +27,11 @@ const config = configSchema.parse({
   excelPath: 'E:\\patent-data\\metadata.xlsx',
   columns: {},
 })
-const post = (body: unknown, origin = 'http://localhost:3000') =>
+const post = (body: unknown, origin = 'http://localhost:3000', host?: string) =>
   historyPOST(
     new NextRequest('http://localhost:3000/api/historical-import', {
       method: 'POST',
-      headers: { origin, 'Content-Type': 'application/json' },
+      headers: { origin, 'Content-Type': 'application/json', ...(host && { host }) },
       body: JSON.stringify(body),
     }),
   )
@@ -124,5 +124,12 @@ describe('历史导入可直接使用当前配置', () => {
       (await post({ action: 'import', config }, 'https://example.org')).status,
     ).toBe(403)
     expect(mocks.createJob).not.toHaveBeenCalled()
+  })
+
+  it('按浏览器实际访问的主机和端口校验本地工作台', async () => {
+    const body = { action: 'import', config }
+    expect((await post(body, 'http://127.0.0.1:3003', '127.0.0.1:3003')).status).toBe(202)
+    expect((await post(body, 'http://127.0.0.1:3000', '127.0.0.1:3003')).status).toBe(403)
+    expect(mocks.createJob).toHaveBeenCalledTimes(1)
   })
 })

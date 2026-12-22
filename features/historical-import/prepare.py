@@ -18,6 +18,7 @@ from zipfile import ZipFile
 import duckdb
 import fastexcel
 import openpyxl
+import pyarrow as pa
 
 MODULE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("pdf_extract", MODULE / "pdf/extract-patent-pdf.py")
@@ -414,10 +415,10 @@ def prepare_records(config, output, parent_exited, connection, resources):
     engine = None
     if stage in ('text', 'all') and any(config.get(key) for key in ('descriptionPath', 'claimsPath')):
         engine = duckdb.connect(str(output / "join.duckdb"))
-        engine.execute("CREATE OR REPLACE TABLE selected(pub VARCHAR)")
         selected_numbers = [pub for (pub,) in connection.execute("SELECT pub FROM chosen")]
-        if selected_numbers:
-            engine.execute("INSERT INTO selected SELECT unnest(?::VARCHAR[])", [selected_numbers])
+        engine.register("selected_input", pa.table({"pub": pa.array(selected_numbers, type=pa.string())}))
+        engine.execute("CREATE OR REPLACE TABLE selected AS SELECT pub FROM selected_input")
+        engine.unregister("selected_input")
     body_files = list(text_source_files(config)) if engine is not None else []
     body_rows = 0
     last_body_update = monotonic()
@@ -435,7 +436,8 @@ def prepare_records(config, output, parent_exited, connection, resources):
         query = f"""SELECT p.* FROM
                     (SELECT upper(regexp_replace(CAST({key} AS VARCHAR), '\\s', '', 'g')) AS publication_key,
                     {columns} FROM read_parquet(?)) p
-                    JOIN selected s ON s.pub=p.publication_key OR s.pub=('CN' || p.publication_key)"""
+                    JOIN selected s ON s.pub=CASE WHEN starts_with(p.publication_key, 'CN')
+                      THEN p.publication_key ELSE 'CN' || p.publication_key END"""
         cursor = engine.execute(query, [str(path)])
         while batch_rows := cursor.fetchmany(100):
             body_rows += len(batch_rows)
@@ -455,6 +457,11 @@ def prepare_records(config, output, parent_exited, connection, resources):
         report_body(index + 1)
     if engine is not None:
         engine.close()
+    if stage == 'images' and config.get('_streamImages'):
+        from image_stream import write_plan
+        write_plan(connection, output, config)
+        progress(f"已确定 {selected} 件候选，准备按压缩包顺序提取附图", candidateTotal=selected)
+        return
     if stage in ('images', 'all'):
         progress("正在解压目标版本 PDF 并提取附图")
     reader = pdf.TextReader(config["ocr"]) if stage in ('images', 'all') else None
@@ -529,6 +536,11 @@ def prepare_records(config, output, parent_exited, connection, resources):
 
 def requested_numbers(config, output):
     """Disk-backed distinct source keys; database lookup never scans the entire patent table."""
+    if config['stage'] == 'images' and config.get('_streamImages'):
+        from image_stream import scan
+        count = scan(config, output, progress)
+        progress(f"已扫描 {count} 个完整公开号", requestedTotal=count)
+        return
     engine = duckdb.connect(str(output / 'requested.duckdb'))
     engine.execute('CREATE OR REPLACE TABLE requested(pub VARCHAR PRIMARY KEY)')
     if config['stage'] == 'text':
@@ -568,9 +580,12 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--inspect", action="store_true")
     parser.add_argument('--keys', action='store_true')
+    parser.add_argument('--image-plan', action='store_true')
     parser.add_argument('--checkpoint-excel', action='store_true')
     args = parser.parse_args()
     config = json.load(sys.stdin) if args.config == "-" else json.loads(Path(args.config).read_text(encoding="utf-8"))
+    if args.image_plan and config.get('stage') == 'images':
+        config['_streamImages'] = True
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     if args.keys:
@@ -600,5 +615,8 @@ if __name__ == "__main__":
         print(json.dumps({"sourceError": str(error)}, ensure_ascii=False), flush=True)
         sys.exit(1)
     except Exception as error:
-        print(json.dumps({"error": str(error)}, ensure_ascii=False), flush=True)
+        print(json.dumps({
+            "errorType": type(error).__name__,
+            "errorCode": getattr(error, "sqlite_errorname", None) or getattr(error, "errno", None),
+        }), flush=True)
         sys.exit(1)

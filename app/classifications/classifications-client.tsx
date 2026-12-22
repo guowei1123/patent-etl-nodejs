@@ -812,19 +812,29 @@ export function ClassificationsClient() {
   const requestedSearchMode = getClassificationSearchMode(
     searchParams.get('mode'),
   )
-  // /api/config 提供 embedding 是否配置；未配置时前端禁用语义搜索
-  const { data: configData } = useSWR<{ embedding?: { configured?: boolean } }>(
-    '/api/config',
-    fetcher,
-  )
-  const embeddingConfigured = Boolean(configData?.embedding?.configured)
+  // /api/config 提供语义检索是否可用；不可用时前端禁用语义搜索并展示原因
+  const { data: configData } = useSWR<{
+    embedding?: { configured?: boolean }
+    semantic_search?: {
+      available?: boolean
+      reason?: string
+      warning?: string
+      model?: string
+      dimensions?: number | null
+      vector_count?: number
+      ready_count?: number
+    }
+  }>('/api/config', fetcher)
+  const semanticAvailable = Boolean(configData?.semantic_search?.available)
+  const semanticReason = configData?.semantic_search?.reason
+  const semanticWarning = configData?.semantic_search?.warning
   const searchMode =
-    type === 'cpc' || !embeddingConfigured ? 'keyword' : requestedSearchMode
+    type === 'cpc' || !semanticAvailable ? 'keyword' : requestedSearchMode
   const effectiveView = searchMode === 'semantic' ? 'list' : view
   const page = getPositiveInt(searchParams.get('page'), 1)
   const query = searchParams.get('q') || ''
   const hasQuery = Boolean(query.trim())
-  const canUseSemantic = type === 'ipc' && embeddingConfigured
+  const canUseSemantic = type === 'ipc' && semanticAvailable
 
   const listApiUrl = useMemo(() => {
     if (searchMode === 'semantic' && !query.trim()) return null
@@ -980,8 +990,14 @@ export function ClassificationsClient() {
                 <AlertDescription>
                   {type === 'cpc'
                     ? 'CPC 暂未生成向量数据，当前仅支持关键词搜索。'
-                    : '未配置 embedding 服务（OPENAI_EMBEDDING_MODEL），语义搜索已禁用。'}
+                    : semanticReason ||
+                      '语义搜索当前不可用，请检查向量数据与 embedding 服务。'}
                 </AlertDescription>
+              </Alert>
+            ) : null}
+            {canUseSemantic && semanticWarning ? (
+              <Alert className="mt-4">
+                <AlertDescription>{semanticWarning}</AlertDescription>
               </Alert>
             ) : null}
           </CardContent>

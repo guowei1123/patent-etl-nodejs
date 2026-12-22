@@ -10,7 +10,7 @@ vi.mock('node:fs/promises',()=>({
   unlink:vi.fn(async(p:string)=>{s.files.delete(path.resolve(p))}),appendFile:vi.fn(async(p:string,v:string)=>{const file=path.resolve(p);s.files.set(file,Buffer.concat([s.files.get(file)||Buffer.alloc(0),Buffer.from(v)]))}),
 }))
 vi.mock('sharp',()=>({default:()=>({metadata:async()=>({format:'jpeg',width:5,height:5})})}))
-vi.mock('@/lib/oss-client',()=>({
+vi.mock('@/lib/repair-oss-client',()=>({
   patentImageExists:vi.fn(async(k:string)=>s.objects.has(k.toLowerCase())),
   getPatentImage:vi.fn(async(k:string)=>({content:s.objects.get(k.toLowerCase())!})),
   removePatentImage:vi.fn(async(k:string)=>{s.calls.push('delete:'+k);s.objects.delete(k.toLowerCase())}),
@@ -34,7 +34,7 @@ vi.mock('@/lib/pg-db',()=>({
 vi.mock('@/features/historical-import/pdf/historical-pdf',()=>({readVerifiedImage:vi.fn(),validateManifest:vi.fn()}))
 
 import { smsUpdatePlan, runSmsUpdate, saveSmsReviews, startTask, smsPositionPlan, applySmsPositions, runCombinedSms, smsBatchUpdatePlan, startSmsBatchUpdate } from './service'
-import { patentImageExists } from '@/lib/oss-client'
+import { patentImageExists } from '@/lib/repair-oss-client'
 
 const digest=(b:Buffer)=>createHash('sha256').update(b).digest('hex')
 const prefix='patents/batch/1234567/'
@@ -117,7 +117,7 @@ describe('SMS 更新顺序和恢复',()=>{
     expect(s.objects.get((prefix+'SMS_2.JPG').toLowerCase())).toEqual(Buffer.from('new2'))
   })
   it('旧对象内容读取会报 503 时仍可通过覆盖完成修复',async()=>{
-    const {getPatentImage}=await import('@/lib/oss-client')
+    const {getPatentImage}=await import('@/lib/repair-oss-client')
     const mock=vi.mocked(getPatentImage)
     const original=mock.getMockImplementation()!
     mock.mockImplementation(async key=>{
@@ -196,7 +196,7 @@ describe('SMS 一键确认',()=>{
   })
   it('数据库没有 SMS 原图时不启动提取',async()=>{
     s.originalNames=[]
-    await expect(startTask({mode:'sms',number:'CN1234567B',limit:1,delay:3,proxy:'',retry:false})).rejects.toThrow('没有该专利的 SMS 正文图片')
+    await expect(startTask({mode:'sms',number:'CN1234567B',limit:1,delay:3,proxy:'',retry:false})).rejects.toThrow('正文图片提取已停用')
     expect(s.calls).toEqual([])
   })
 })

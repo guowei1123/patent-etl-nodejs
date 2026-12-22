@@ -120,6 +120,13 @@ export async function getClassificationSemanticList(
   filter: ClassificationFilter,
   limit?: number,
 ): Promise<PaginatedResponse<ClassificationSemanticRow>> {
+  // 分类字典与向量都在 Redis 时走 Redis 语义检索，不再依赖 PostgreSQL pgvector
+  if (isRedisClassificationsConfigured()) {
+    const { getClassificationSemanticListFromRedis } = await import(
+      './redis-classification-vectors'
+    )
+    return getClassificationSemanticListFromRedis(filter, limit)
+  }
   const mod = await getDbModule()
   return mod.getClassificationSemanticList(filter, limit)
 }

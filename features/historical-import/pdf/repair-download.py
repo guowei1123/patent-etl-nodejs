@@ -3,11 +3,13 @@
 This command never writes to the database or object storage.
 """
 import argparse
-import os
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import json
-import logging
+from email.utils import parsedate_to_datetime
+from datetime import timezone
+from math import ceil
 import os
 import re
 import time
@@ -41,20 +43,35 @@ class PagePdfDownloader(PatentDownloader):
     def __init__(self):
         super().__init__()
         self.timings = {'page_ms': 0, 'probe_ms': 0, 'transfer_ms': 0}
+        self._verified_pdf = None
+
+    # Both library entry points retry network failures. Only the scheduler
+    # can suspend every download immediately on an HTTP 429.
+    def download_patent(self, patent_number, output_dir='.'):
+        if not NUMBER.fullmatch(patent_number):
+            raise ValueError('公开号无效')
+        page = self._fetch_patent_page(patent_number)
+        link = self._retrieve_pdf_link(patent_number, page)
+        content = self._download_pdf_data(link, patent_number, page.url)
+        with (Path(output_dir) / (patent_number + '.pdf')).open('xb') as output:
+            output.write(content)
+        return True
 
     def _fetch_patent_page(self, patent_number):
         started = time.perf_counter()
         try:
-            return super()._fetch_patent_page(patent_number)
+            page = self.session.get(f'https://patents.google.com/patent/{patent_number}/en',
+                                    timeout=self.timeout, allow_redirects=True)
+            page.raise_for_status()
+            return page
         finally:
             self.timings['page_ms'] += round((time.perf_counter() - started) * 1000)
 
     def _download_pdf_data(self, pdf_link, patent_number, referer):
-        started = time.perf_counter()
-        try:
-            return super()._download_pdf_data(pdf_link, patent_number, referer)
-        finally:
-            self.timings['transfer_ms'] += round((time.perf_counter() - started) * 1000)
+        cached, self._verified_pdf = self._verified_pdf, None
+        if cached and cached[:2] == (patent_number, pdf_link):
+            return cached[2]
+        raise ValueError('缺少已校验的 PDF 数据')
 
     def _build_pdf_candidate_urls(self, patent_page, patent_number):
         soup = BeautifulSoup(patent_page.content, 'html.parser')
@@ -75,11 +92,13 @@ class PagePdfDownloader(PatentDownloader):
         return urls
 
     def _retrieve_pdf_link(self, patent_number, patent_page):
+        self._verified_pdf = None
+        self.timings['transfer_ms'] = 0
         started = time.perf_counter()
         try:
             return self._probe_pdf_link(patent_number, patent_page)
         finally:
-            self.timings['probe_ms'] += round((time.perf_counter() - started) * 1000)
+            self.timings['probe_ms'] += max(0, round((time.perf_counter() - started) * 1000) - self.timings['transfer_ms'])
 
     def _probe_pdf_link(self, patent_number, patent_page):
         urls = self._build_pdf_candidate_urls(patent_page, patent_number)
@@ -95,10 +114,21 @@ class PagePdfDownloader(PatentDownloader):
                     if not response.ok:
                         failures.append(f'PDF 服务返回 HTTP {response.status_code}')
                         continue
-                    header = next(response.iter_content(chunk_size=1024), b'')
+                    chunks = response.iter_content(chunk_size=64 * 1024)
+                    header = next(chunks, b'')
                     if header.startswith(b'%PDF-'):
                         final = urlparse(response.url)
                         if final.scheme == 'https' and final.hostname in ('patents.google.com', 'patentimages.storage.googleapis.com'):
+                            # Consume the verified response once, before its context closes.
+                            started = time.perf_counter()
+                            content = io.BytesIO()
+                            content.write(header)
+                            for chunk in chunks:
+                                if content.tell() + len(chunk) > 100 * 1024 * 1024:
+                                    raise ValueError('PDF 超过 100 MB')
+                                content.write(chunk)
+                            self.timings['transfer_ms'] += round((time.perf_counter()-started)*1000)
+                            self._verified_pdf = (patent_number, response.url, content.getvalue())
                             return response.url
                         failures.append('PDF 地址跳转到不受支持的站点')
                     else:
@@ -112,14 +142,17 @@ class PagePdfDownloader(PatentDownloader):
         raise PatentNotFoundError('页面有 PDF 链接，但无法下载：' + '；'.join(dict.fromkeys(failures)))
 
 
-class RateLimitHandler(logging.Handler):
-    def __init__(self):
-        super().__init__()
-        self.limited = False
-
-    def emit(self, record):
-        if '429' in record.getMessage():
-            self.limited = True
+def retry_after_seconds(value):
+    value = (value or '').strip()
+    try:
+        if re.fullmatch(r'[0-9]+', value):
+            return int(value)
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0, ceil(date.timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
 
 
 class RepairReader(extractor.TextReader):
@@ -165,14 +198,100 @@ def candidates(source, selected):
                 continue
             yield item
 
-def is_rate_limited(error):
+def rate_limit_response(error):
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
         if getattr(getattr(error, 'response', None), 'status_code', None) == 429:
-            return True
+            return error.response
         error = error.__cause__ or error.__context__
-    return False
+    return None
+
+
+def is_rate_limited(error):
+    return rate_limit_response(error) is not None
+
+
+def prepare_item(item, args, root, downloads, downloader, reader):
+    number = item['publication_number']
+    reader.caption_ocr_cache = None
+    downloader._verified_pdf = None
+    result = {'publication_number': number, 'batch': item['batch'], 'candidate_image_names': item['image_names']}
+    downloader.timings = {'page_ms': 0, 'probe_ms': 0, 'transfer_ms': 0}
+    timings = downloader.timings
+    reader.profile = {}
+    try:
+        target = downloads / (number + '.pdf')
+        timings['cached_pdf'] = target.exists()
+        if not target.exists():
+            if args.local_only:
+                result['error_code'] = 'local_pdf_missing'
+                raise FileNotFoundError('本地 PDF 已移走，等待下次下载')
+            if not downloader.download_patent(number, str(downloads)):
+                raise ValueError('已找到 PDF 链接，但下载失败，请检查代理后重试')
+        if not target.is_file() or target.stat().st_size > 100 * 1024 * 1024:
+            raise ValueError('PDF 不存在或超过 100 MB')
+        started = time.perf_counter()
+        content = target.read_bytes()
+        if not content.startswith(b'%PDF-'):
+            raise ValueError('下载内容不是 PDF')
+        # Only reuse the cover check for the exact bytes verified by the download worker.
+        if not (args.local_only and (args.single_stdin or args.worker) and item.get('verified_pdf_hash')
+                and item['verified_pdf_hash'] == hashlib.sha256(content).hexdigest()):
+            with pymupdf.open(stream=content, filetype='pdf') as doc:
+                if doc.needs_pass or not 1 <= len(doc) <= 500:
+                    raise ValueError('PDF 加密或页数不符合要求')
+                first = reader.read(doc[0])
+                actual = extractor.publication_number_on_page(doc[0], first)
+                if actual != number:
+                    raise ValueError(f'PDF 首页公开号不匹配或无法识别: {actual}')
+        timings['verify_ms'] = round((time.perf_counter() - started) * 1000)
+        if args.pdf_only:
+            result.update(status='pdf_ready', pdf=str(target), pdf_hash=hashlib.sha256(content).hexdigest(), repair_revision=REPAIR_REVISION)
+            result['timings'] = timings
+            return result
+        settings = SimpleNamespace(output=str(root / 'images-v3'), batch='repair', dpi=220 if args.fast_drawing else 300,
+                                   pages=None, before_year=9999, max_pages=500,
+                                   figures=True, drawing_only=True, clean_drawing=True, save_pdf=False)
+        started = time.perf_counter()
+        try:
+            manifest = extractor.extract(content, target.name, str(target), settings, reader)
+        finally:
+            timings['extract_ms'] = round((time.perf_counter() - started) * 1000)
+            timings['extract_detail'] = reader.profile
+        if manifest['status'] != 'extracted' or not manifest.get('images'):
+            raise ValueError(manifest.get('error', '无法确认说明书附图页'))
+        result.update(status='ready', pdf=str(target), pdf_hash=manifest['pdf_hash'],
+                      manifest=str(Path(manifest['directory']) / 'manifest.json'),
+                      drawing_pages=len(manifest['images']), repair_revision=REPAIR_REVISION)
+    except Exception as error:
+        limited = rate_limit_response(error)
+        if limited is not None:
+            result.update(status='rate_limited', error_code='rate_limited',
+                          retry_after_seconds=retry_after_seconds(limited.headers.get('Retry-After')),
+                          error='Google Patents 返回请求过于频繁，请稍后重试')
+        elif isinstance(error, requests.RequestException):
+            status = getattr(error.response, 'status_code', None)
+            result.update(status='failed', error=f'专利详情页返回 HTTP {status}' if status else '专利详情页连接失败，请检查代理和网络')
+        else:
+            result.update(status='failed', error=str(error))
+        if isinstance(error, PdfLinkMissing):
+            result['error_code'] = 'no_pdf_link'
+    result['timings'] = timings
+    return result
+
+
+def run_worker(args, root, downloads, downloader, reader):
+    # A request gets one response, even on a 429. The parent schedules retries.
+    for line in sys.stdin:
+        item = json.loads(line)
+        if (not NUMBER.fullmatch(item.get('publication_number', ''))
+                or not isinstance(item.get('batch'), str) or not isinstance(item.get('image_names'), list)):
+            raise ValueError('候选记录无效')
+        with redirect_stdout(sys.stderr):
+            result = prepare_item(item, args, root, downloads, downloader, reader)
+        print(json.dumps({'request_id': item['request_id'], 'result': result}, ensure_ascii=False), flush=True)
+    return 0
 
 
 def main():
@@ -183,10 +302,15 @@ def main():
     parser.add_argument('--limit', type=int, default=10)
     parser.add_argument('--delay', type=float, default=3)
     parser.add_argument('--ocr', action='store_true')
+    parser.add_argument('--fast-drawing', action='store_true', help='批量修复使用 220 DPI，优先采用 PDF 文本图号')
     parser.add_argument('--retry-failed', action='store_true', help='重试报告中已失败的记录')
     parser.add_argument('--single-stdin', action='store_true', help='从标准输入读取单件候选；报告与表格由调用方维护')
     parser.add_argument('--pdf-only', action='store_true', help='只下载并校验 PDF，不提取说明书附图')
+    parser.add_argument('--local-only', action='store_true', help='只提取已有 PDF，禁止联网下载')
+    parser.add_argument('--worker', action='store_true', help='持续接收逐行 JSON，复用下载连接或提取引擎')
     args = parser.parse_args()
+    if args.worker and (args.single_stdin or args.pdf_only == args.local_only):
+        parser.error('常驻进程须选择下载或本地提取')
     if args.limit < 1 or args.delay < 0 or any(not NUMBER.fullmatch(n) for n in args.publication):
         parser.error('limit 必须大于 0，delay 不得为负，公开号需为完整 CN 公开号')
     root = Path(args.output).resolve()
@@ -196,7 +320,7 @@ def main():
     processed = set()
     previous = {}
     notes = {}
-    if report_path.exists() and not args.single_stdin:
+    if not args.worker and not args.single_stdin and report_path.exists():
         with report_path.open(encoding='utf-8') as report:
             for line in report:
                 record = json.loads(line)
@@ -207,11 +331,15 @@ def main():
                 if reusable or (record.get('status') == 'failed' and not args.retry_failed and not args.publication):
                     processed.add(record['publication_number'])
     downloader = PagePdfDownloader()
-    rate_limit = RateLimitHandler()
-    logging.getLogger('patent_downloader').addHandler(rate_limit)
     reader = RepairReader(args.ocr)
     # Set to 0 to restore high-resolution OCR for every figure crop.
     reader.reuse_caption_ocr = os.environ.get('PDF_REUSE_CAPTION_OCR', '1') == '1'
+    reader.fast_drawing = args.fast_drawing and reader.reuse_caption_ocr
+    if args.worker:
+        try:
+            return run_worker(args, root, downloads, downloader, reader)
+        finally:
+            downloader.session.close()
     count = 0
     failed = False
     single_item = json.load(sys.stdin) if args.single_stdin else None
@@ -223,72 +351,21 @@ def main():
             if number in processed:
                 continue
             count += 1
-            result = {'publication_number': number, 'batch': item['batch'], 'candidate_image_names': item['image_names']}
-            downloader.timings = {'page_ms': 0, 'probe_ms': 0, 'transfer_ms': 0}
-            timings = downloader.timings
-            reader.profile = {}
-            try:
-                target = downloads / (number + '.pdf')
-                timings['cached_pdf'] = target.exists()
-                if not target.exists():
-                    if not downloader.download_patent(number, str(downloads)):
-                        raise ValueError('已找到 PDF 链接，但下载失败，请检查代理后重试')
-                if not target.is_file() or target.stat().st_size > 100 * 1024 * 1024:
-                    raise ValueError('PDF 不存在或超过 100 MB')
-                started = time.perf_counter()
-                content = target.read_bytes()
-                if not content.startswith(b'%PDF-'):
-                    raise ValueError('下载内容不是 PDF')
-                with pymupdf.open(stream=content, filetype='pdf') as doc:
-                    if doc.needs_pass or not 1 <= len(doc) <= 500:
-                        raise ValueError('PDF 加密或页数不符合要求')
-                    first = reader.read(doc[0])
-                    actual = extractor.publication_number_on_page(doc[0], first)
-                    if actual != number:
-                        raise ValueError(f'PDF 首页公开号不匹配或无法识别: {actual}')
-                timings['verify_ms'] = round((time.perf_counter() - started) * 1000)
-                if args.pdf_only:
-                    result.update(status='pdf_ready', pdf=str(target), pdf_hash=hashlib.sha256(content).hexdigest(), repair_revision=REPAIR_REVISION)
-                    processed.add(number)
-                    result['timings'] = timings
-                    report.write(json.dumps(result, ensure_ascii=False) + '\n')
-                    report.flush()
-                    print(json.dumps(result, ensure_ascii=False), flush=True)
-                    if count >= args.limit:
-                        break
-                    time.sleep(args.delay)
-                    continue
-                settings = SimpleNamespace(output=str(root / 'images-v3'), batch='repair', dpi=300,
-                                           pages=None, before_year=9999, max_pages=500,
-                                           figures=True, drawing_only=True, clean_drawing=True, save_pdf=False)
-                started = time.perf_counter()
-                try:
-                    manifest = extractor.extract(content, target.name, str(target), settings, reader)
-                finally:
-                    timings['extract_ms'] = round((time.perf_counter() - started) * 1000)
-                    timings['extract_detail'] = reader.profile
-                if manifest['status'] != 'extracted' or not manifest.get('images'):
-                    raise ValueError(manifest.get('error', '无法确认说明书附图页'))
-                result.update(status='ready', pdf=str(target), pdf_hash=manifest['pdf_hash'],
-                              manifest=str(Path(manifest['directory']) / 'manifest.json'),
-                              drawing_pages=len(manifest['images']), repair_revision=REPAIR_REVISION)
+            result = prepare_item(item, args, root, downloads, downloader, reader)
+            if result['status'] in ('pdf_ready', 'ready'):
                 processed.add(number)
-                prior = previous.get((number, item['batch']), {})
-                if prior.get('error_code') == 'no_pdf_link' or prior.get('error') in (NO_PDF_ERROR, f'Could not find a verified PDF download link for patent {number}'):
-                    notes[(number, item['batch'])] = None
-            except Exception as error:
-                rate_limit.limited |= is_rate_limited(error)
-                message = 'Google Patents 返回请求过于频繁，请稍后重试' if rate_limit.limited else str(error)
-                result.update(status='failed', error=message)
-                if isinstance(error, PdfLinkMissing):
-                    result['error_code'] = 'no_pdf_link'
+                if result['status'] == 'ready':
+                    prior = previous.get((number, item['batch']), {})
+                    if prior.get('error_code') == 'no_pdf_link' or prior.get('error') in (NO_PDF_ERROR, f'Could not find a verified PDF download link for patent {number}'):
+                        notes[(number, item['batch'])] = None
+            else:
+                if result.get('error_code') == 'no_pdf_link':
                     notes[(number, item['batch'])] = 'no_pdf_link'
                 failed = True
-            result['timings'] = timings
             report.write(json.dumps(result, ensure_ascii=False) + '\n')
             report.flush()
             print(json.dumps(result, ensure_ascii=False), flush=True)
-            if rate_limit.limited:
+            if result['status'] == 'rate_limited':
                 print('检测到 HTTP 429，停止本次任务；请稍后重试。', flush=True)
                 break
             if count >= args.limit:
@@ -306,7 +383,7 @@ def main():
             failed = True
     if not count:
         print('没有需要处理的候选记录。', flush=True)
-    return 1 if failed or rate_limit.limited else 0
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

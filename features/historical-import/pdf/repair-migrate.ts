@@ -1,16 +1,13 @@
+import { createRepairPool } from '../../../lib/repair-db.ts'
 import { createHash } from 'node:crypto'
-import pg from 'pg'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
-import { getPatentImage, patentImageExists, putPatentImage } from '../../../lib/oss-client.ts'
+import { getPatentImage, patentImageExists, putPatentImage } from '../../../lib/repair-oss-client.ts'
 import { legacyRepairImageKey } from './repair-key.ts'
 import { readVerifiedImage, validateManifest, type PdfManifest } from './historical-pdf.ts'
 
 const apply = process.argv.includes('--apply')
-const pool = new pg.Pool(process.env.DATABASE_URL ? { connectionString: process.env.DATABASE_URL } : {
-  host: process.env.CNIPA_PG_HOST, port: Number(process.env.CNIPA_PG_PORT || 5432),
-  database: process.env.CNIPA_PG_DB, user: process.env.CNIPA_PG_USER, password: process.env.CNIPA_PG_PASSWORD,
-})
+const pool = createRepairPool()
 const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex')
 type Row = { image_id:string; asset_id:string; source_key:string; content_hash:string; content_type:string; size:number; width:number|null; height:number|null; batch_id:string; doc_number:string; kind:string; sort_order:number|null }
 

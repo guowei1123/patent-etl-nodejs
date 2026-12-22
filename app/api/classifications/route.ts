@@ -26,6 +26,14 @@ function getClassificationSearchMode(
   return value === 'semantic' ? 'semantic' : 'keyword'
 }
 
+/** 去掉错误信息中可能出现的凭据，避免通过接口外泄。 */
+function redactSensitive(message: string): string {
+  return message
+    .replace(/\/\/[^/\s:@]+:[^/\s@]+@/g, '//***:***@')
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
+    .slice(0, 300)
+}
+
 export async function GET(request: NextRequest) {
   try {
     const searchParams = request.nextUrl.searchParams
@@ -59,6 +67,48 @@ export async function GET(request: NextRequest) {
         )
       }
 
+      if (!q) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: '语义搜索需要输入技术描述或关键词',
+          },
+          { status: 400 },
+        )
+      }
+
+      const semanticLimit = Math.min(
+        parsePositiveInt(searchParams.get('limit'), 20),
+        50,
+      )
+
+      // 向量存放在 Redis 时不初始化 PostgreSQL，避免数据库迁移语句阻塞请求
+      if (isRedisClassificationsConfigured()) {
+        const { getClassificationVectorSearchAvailability } = await import(
+          '@/lib/redis-classification-vectors'
+        )
+        const availability = await getClassificationVectorSearchAvailability(type)
+        if (!availability.available) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: availability.reason || '语义搜索当前不可用',
+            },
+            { status: 400 },
+          )
+        }
+
+        const result = await getClassificationSemanticList(
+          { type, q },
+          semanticLimit,
+        )
+
+        return NextResponse.json({
+          success: true,
+          data: result,
+        })
+      }
+
       if (!isEmbeddingConfigured()) {
         return NextResponse.json(
           {
@@ -70,21 +120,11 @@ export async function GET(request: NextRequest) {
         )
       }
 
-      if (!q) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: '语义搜索需要输入技术描述或关键词',
-          },
-          { status: 400 },
-        )
-      }
-
       await initializeDatabase()
 
       const result = await getClassificationSemanticList(
         { type, q },
-        Math.min(parsePositiveInt(searchParams.get('limit'), 20), 50),
+        semanticLimit,
       )
 
       return NextResponse.json({
@@ -122,10 +162,17 @@ export async function GET(request: NextRequest) {
     })
   } catch (error) {
     console.error('查询分类字典失败:', error)
+
+    // 语义检索失败多来自 embedding 服务或向量数据，返回具体原因便于排查
+    const isSemantic = request.nextUrl.searchParams.get('mode') === 'semantic'
+    const message = error instanceof Error ? error.message : ''
+
     return NextResponse.json(
       {
         success: false,
-        error: '分类字典查询失败，请检查数据库连接后重试',
+        error: isSemantic
+          ? `语义检索失败：${redactSensitive(message) || '未知错误'}`
+          : '分类字典查询失败，请检查数据库连接后重试',
       },
       { status: 500 },
     )

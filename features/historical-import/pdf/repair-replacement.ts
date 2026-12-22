@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { mkdir, open, readFile } from 'node:fs/promises'
 import path from 'node:path'
-import { getPatentImage, putPatentImage } from '../../../lib/oss-client.ts'
+import { getPatentImage, putPatentImage } from '../../../lib/repair-oss-client.ts'
 import { parsePublicationNumber } from './historical-pdf.ts'
 
 export type Replacement = { oldKey:string; newHash:string; oldHash:string; backup:string }

@@ -100,6 +100,28 @@ describe('metadata chunk recovery', () => {
     await expect(outcomes.next()).rejects.toThrow('stopped')
   })
 
+  it('reports committed rows in source order before stopping a mixed batch', async () => {
+    const rows = [record(1), record(2), record(3)]
+    const written: ImportRecord[] = []
+    let stopping = false
+    const outcomes = publishMetadataChunks(
+      rows,
+      async () => {
+        stopping = true
+        return [null, { skipped: false, removed: 0 }, null]
+      },
+      async (item) => {
+        written.push(item)
+        return { skipped: false, removed: 1 }
+      },
+      async () => { if (stopping) throw new Error('stopped') },
+    )
+    expect((await outcomes.next()).value).toMatchObject({ record: rows[0], result: { removed: 1 } })
+    expect((await outcomes.next()).value).toMatchObject({ record: rows[1], result: { removed: 0 } })
+    await expect(outcomes.next()).rejects.toThrow('stopped')
+    expect(written).toEqual([rows[0]])
+  })
+
   it('isolates failed rows in source order without replaying committed batches', async () => {
     const calls: number[] = []
     const rows = [record(1), record(2), record(3)]
@@ -207,7 +229,7 @@ describe.skipIf(process.env.HISTORY_BATCH_TEST !== '1')(
       ).toEqual({ skipped: true, removed: 0 })
       expect(
         (await publishMetadataBatch(pool, rows, config, 'job', batches)).every(
-          (r) => r.skipped,
+          (r) => r?.skipped,
         ),
       ).toBe(true)
     })
@@ -283,7 +305,83 @@ describe.skipIf(process.env.HISTORY_BATCH_TEST !== '1')(
           'cleanup',
           batches,
         ),
-      ).rejects.toThrow()
+      ).resolves.toEqual([null])
+    })
+    it('bulk writes independent applications and isolates only records requiring grant cleanup', async () => {
+      const application = (n: number): ImportRecord => {
+        const grant = record(n)
+        return {
+          ...grant,
+          publication: grant.publication.replace(/B$/, 'A'),
+          kind: 'A',
+          applicant: '',
+          inventor: '',
+          ipc: '',
+        }
+      }
+      const rows = [application(600), application(601), application(602), application(603), record(604)]
+      const cleanupConfig = { ...config, cleanupApplications: true }
+      for (const n of [601, 602, 603, 604, 605]) {
+        const r = record(n)
+        await pool.query(
+          `INSERT INTO cnipa.patent(doc_number,kind,app_number,pub_date,title,description,claims)
+          VALUES($1,'B',$2,$3,'授权标题','{"embodiment":"正文"}','["权利要求"]')`,
+          [r.publication.slice(2, -1), n >= 604 ? null : r.application, r.date],
+        )
+        if (n !== 602) await pool.query(
+          `INSERT INTO cnipa.history_import_part(patent_id,part,fingerprint,job_id)
+          SELECT id,'images','seed','test-fixture' FROM cnipa.patent WHERE doc_number=$1 AND kind='B'`,
+          [r.publication.slice(2, -1)],
+        )
+      }
+      for (const n of [603, 604, 605]) {
+        const r = application(n)
+        await pool.query(
+          `INSERT INTO cnipa.patent(doc_number,kind,app_number,pub_date,title)
+          VALUES($1,'A',$2,$3,'原申请标题')`,
+          [r.publication.slice(2, -1), r.application, r.date],
+        )
+      }
+      let attempts = 0
+      const individual: string[] = []
+      const publish = (items: ImportRecord[]) => publishMetadataChunks(
+        items,
+        async (candidates) => {
+          attempts++
+          return publishMetadataBatch(pool, candidates, cleanupConfig, 'targeted', batches)
+        },
+        async (item) => {
+          individual.push(item.publication)
+          return publishRecord(pool, item, cleanupConfig, 'targeted', async () => {
+            throw new Error('no upload')
+          }, 0, batches)
+        },
+        async () => {},
+      )
+      const outcomes = await collect(publish(rows))
+      expect(attempts).toBe(1)
+      expect(individual).toEqual([rows[3].publication, rows[4].publication])
+      expect(outcomes.map(({ record: r }) => r.publication)).toEqual(rows.map((r) => r.publication))
+      expect(outcomes.map(({ result }) => result)).toEqual([
+        { skipped: false, removed: 0 },
+        { skipped: true, removed: 0 },
+        { skipped: false, removed: 0 },
+        { skipped: false, removed: 1 },
+        { skipped: false, removed: 1 },
+      ])
+      const existingApplications = await pool.query(
+        "SELECT doc_number FROM cnipa.patent WHERE kind='A' AND doc_number BETWEEN '9000600' AND '9000604' ORDER BY doc_number",
+      )
+      expect(existingApplications.rows.map((p) => p.doc_number)).toEqual(['9000600', '9000602'])
+
+      const linked = [application(605), record(605)]
+      const linkedOutcomes = await collect(publish(linked))
+      expect(attempts).toBe(2)
+      expect(individual.slice(2)).toEqual(linked.map((r) => r.publication))
+      expect(linkedOutcomes.map(({ result }) => result)).toEqual([
+        { skipped: false, removed: 0 },
+        { skipped: false, removed: 1 },
+      ])
     })
     it('supports cleanup-enabled new grants through COPY', async () => {
       const results = await publishMetadataBatch(

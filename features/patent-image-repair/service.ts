@@ -7,18 +7,25 @@ import { createInterface } from 'node:readline'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { pipeline as streamPipeline } from 'node:stream/promises'
 import { readVerifiedImage, validateManifest, type PdfManifest } from '@/features/historical-import/pdf/historical-pdf'
-import { getSmsReviewSource, getSmsOriginals, acquireSmsUpdateClient, getPatentDrawingKeys } from '@/lib/pg-db'
+import { getSmsReviewSource, getSmsOriginals, acquireSmsUpdateClient, getPatentDrawingKeys, getCompletedDrawingRepairs } from '@/lib/pg-db'
 import { extractSmsContexts } from './sms-context'
 import { planSmsPositions } from './sms-position'
 import { boundedQueue, runPipeline, serialQueue } from './pipeline'
 import { cleanupCompletedArtifacts } from './cleanup'
 import { getRepairPaths, defaultRepairPaths, repairEnvironment } from './settings'
 import { planSmsReplacement } from '../historical-import/pdf/sms-repair-plan'
-import { getPatentImage, patentImageExists, putPatentImage, removePatentImage } from '@/lib/oss-client'
+import { StorageGate, StorageStopped, temporaryStorageError, type StorageProgress } from './storage-gate'
+import { pendingDrawing } from './corrupt-drawing'
+import { getPatentImage, inspectDrawingObject, patentImageExists, putPatentImage, removePatentImage } from '@/lib/repair-oss-client'
 import sharp from 'sharp'
+import { deleteDuplicateSms } from './sms-delete'
+import { excelBatcher } from './excel-batcher'
+import { pdfWorkers } from './pdf-workers'
+import { DownloadPacer, wasRateLimited, type Cooldown, type DownloadStats } from './download-pacer'
+import { planStages, type Stages, type StageStats, type PipelineItem, type HistoryRecord } from './stage-status'
 
 type Mode = 'preview' | 'download' | 'apply' | 'apply-batch' | 'sms' | 'sms-apply' | 'sms-apply-batch'
-type Task = { mode: Mode; status: 'running' | 'completed' | 'failed' | 'stopped'; number?: string; limit: number; completed: number; failed: number; message: string; logs: string[]; startedAt: string; stopping?: boolean; warning?: string; excelPending?:number; timings?:{downloadMs:number;smsMs:number;drawingMs:number;excelMs:number} }
+type Task = { storage?:StorageProgress; downloads?:DownloadStats; stats?:StageStats; mode: Mode; status: 'running' | 'completed' | 'failed' | 'stopped'; number?: string; limit: number; completed: number; failed: number; message: string; logs: string[]; startedAt: string; stopping?: boolean; warning?: string; excelPending?:number; timings?:{downloadMs:number;smsMs:number;drawingMs:number;excelMs:number} }
 type Store = { task: Task | null; child: ChildProcess | null }
 const scope = globalThis as typeof globalThis & { __patentRepairTask?: Store }
 const store = scope.__patentRepairTask ||= { task: null, child: null }
@@ -459,10 +466,8 @@ export async function runCombinedSms(numbers:string[], hooks:{stopped:()=>boolea
   }
 }
 
-type PipelineItem = {publication_number:string;batch:string;image_names:string[];repair_status?:string;storage_note?:string}
-const isSmsOnlyCandidate=(item:PipelineItem)=>item.image_names.length>0 && item.image_names.every(name=>/^SMS_[1-9]\d*\.JPG$/i.test(name.trim()))
-type PipelineRecord = {publication_number:string;batch:string;status:string;error?:string;error_code?:string;pdf?:string;pdf_hash?:string;manifest?:string;repair_revision?:number}
-type ExcelAction={id:string;kind:'mark'|'pdf-note'|'storage-note';number:string;batch:string;note?:string|null}
+type PipelineRecord = {cooldown?:Cooldown;retry_after_seconds?:number|null;publication_number:string;batch:string;status:string;error?:string;error_code?:string;pdf?:string;pdf_hash?:string;manifest?:string;repair_revision?:number;storage_scope?:string}
+type ExcelAction={id:string;kind:'mark'|'sms-mark'|'pdf-note'|'storage-note';number:string;batch:string;note?:string|null}
 
 async function runPipelineChild(command:string,args:string[],proxy:string,input?:string) {
   return new Promise<{code:number|null;signal:NodeJS.Signals|null;records:Record<string,unknown>[];stderr:string} >((resolve,reject)=>{
@@ -473,13 +478,16 @@ async function runPipelineChild(command:string,args:string[],proxy:string,input?
     createInterface({input:child.stdout!}).on('line',read)
     createInterface({input:child.stderr!}).on('line',line=>{stderr=(stderr+line+'\n').slice(-12000);read(line)})
     child.once('error',reject)
+    child.stdin!.once('error',reject)
     child.once('close',(code,signal)=>resolve({code,signal,records,stderr:stderr.trim()}))
     child.stdin!.end(input)
   })
 }
 
 export function drawingFailureDetail(result:{code:number|null;signal:NodeJS.Signals|null;records:Record<string,unknown>[];stderr:string}) {
-  const structured=result.records.find(record=>typeof record.error==='string' && record.error.trim())?.error
+  const errors=result.records.filter(record=>typeof record.error==='string' && record.error.trim())
+  const warnings=errors.filter(record=>record.status==='finalize_failed')
+  const structured=[...new Set([...errors.filter(record=>record.status!=='finalize_failed'),...warnings].map(record=>record.error))].join('。') || undefined
   let detail=typeof structured==='string' ? structured : result.stderr || '子进程没有输出错误信息'
   for(const key of ['DATABASE_URL','CNIPA_PG_PASSWORD','MINIO_ACCESS_KEY','MINIO_SECRET_KEY','CNIPA_OSS_ACCESS_KEY_ID','CNIPA_OSS_ACCESS_KEY_SECRET']) {
     const secret=process.env[key]
@@ -501,26 +509,38 @@ async function snapshotWorkbook(python:string,target:string) {
   } catch(error) {child.kill();throw error}
 }
 
-async function* readPipelineSnapshot(file:string) {
+async function* readJsonLines<T>(file:string,optional=false) {
   const stream=createReadStream(file,{encoding:'utf8'})
   const lines=createInterface({input:stream,crlfDelay:Infinity})
-  try {for await(const line of lines) if(line.trim()) yield JSON.parse(line) as PipelineItem}
+  try {for await(const line of lines) if(line.trim()) yield JSON.parse(line) as T}
+  catch(error) {if(!optional || (error as NodeJS.ErrnoException).code!=='ENOENT') throw error}
   finally {lines.close();stream.destroy()}
 }
 
-export function startContinuousPipeline(input:{delay:number;proxy:string;retry:boolean;concurrency:number}) {
+export function startContinuousPipeline(input:{delay:number;proxy:string;retry:boolean;recheckMissing?:boolean;concurrency:number}) {
   if(store.task?.status==='running') throw new Error('已有任务正在运行，请等待完成')
   if(!Number.isSafeInteger(input.concurrency)||input.concurrency<1) throw new Error('并行数量需为正整数')
   const settings=getRepairPaths()
-  const task:Task={mode:'download',status:'running',limit:0,completed:0,failed:0,message:'正在读取候选名单…',logs:[],startedAt:new Date().toISOString(),excelPending:0,timings:{downloadMs:0,smsMs:0,drawingMs:0,excelMs:0}}
+  const stats:StageStats={
+    partial:0,skippedCompleted:0,databaseMissing:0,
+    sms:{cleaned:0,objects:0,alreadyCleaned:0,failed:0},
+    drawing:{replaced:0,images:0,alreadyUpdated:0,missing:0,failed:0},
+  }
+  const task:Task={stats,mode:'download',status:'running',limit:0,completed:0,failed:0,message:'正在读取候选名单…',logs:[],startedAt:new Date().toISOString(),excelPending:0,timings:{downloadMs:0,smsMs:0,drawingMs:0,excelMs:0}}
   store.task=task;store.child=null
   const log=(line:string)=>{task.logs.push(line);if(task.logs.length>100) task.logs.shift()}
   const suffix=settings.candidateFile===defaultRepairPaths.candidateFile?'':`-${createHash('sha256').update(settings.candidateFile).digest('hex').slice(0,16)}`
-  const pipelineHistory=path.join(root,`pipeline-report${suffix}.jsonl`)
+  const pipelineHistory=path.join(root,`pipeline-report${suffix}-sms-delete-v1.jsonl`)
   const excelOutbox=path.join(root,`excel-sync${suffix}.jsonl`)
-  const serial=serialQueue(),throttle=serialQueue(),updates=boundedQueue(input.concurrency)
+  const serial=serialQueue(),network=serialQueue()
+  const checks=boundedQueue(input.concurrency),extracts=boundedQueue(input.concurrency),updates=boundedQueue(input.concurrency)
+  const pacer=new DownloadPacer(input.delay)
+  const downloads=task.downloads=pacer.stats
   const python=process.env.PDF_PYTHON || path.resolve('.venv-pdf',process.platform==='win32'?'Scripts/python.exe':'bin/python')
-  let lastStart=0,rateLimited=false,serviceUnavailable=false,storageFailures=0
+  let aborted=false
+  const stopped=()=>!!task.stopping||aborted
+  const storage=new StorageGate(input.concurrency,stopped,log)
+  task.storage=storage.stats
   void (async()=>{
     await mkdir(root,{recursive:true})
     const pending=new Map<string,ExcelAction>()
@@ -530,39 +550,75 @@ export function startContinuousPipeline(input:{delay:number;proxy:string;retry:b
       for(const id of event.done||[]) pending.delete(id)
     }} catch(error) {if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error}
     task.excelPending=pending.size
-    let syncBlocked=false
+    const excel=excelBatcher(pending,async items=>{
+      const started=Date.now()
+      log(`正在同步 ${items.length} 项 Excel 状态…`)
+      try {
+        const result=await runPipelineChild(process.execPath,['--env-file-if-exists=.env','--experimental-strip-types',path.resolve('features/historical-import/pdf/repair-batch-finalize.ts')],'',JSON.stringify(items))
+        if(result.code!==0 || !result.records.some(record=>record.status==='finalized')) throw new Error(String(result.records.find(record=>record.error)?.error||'Excel 同步失败，PDF 已保留'))
+        await serial(()=>appendFile(excelOutbox,JSON.stringify({done:items.map(item=>item.id)})+'\n','utf8'))
+        log(`Excel 已同步 ${items.length} 项，已核对的 PDF 已清理`)
+      } finally {task.timings!.excelMs+=Date.now()-started}
+    },error=>{
+      task.warning=error instanceof Error?error.message:String(error)
+      log(`Excel 同步失败，待重试 ${pending.size} 项：${task.warning}`)
+    },()=>{
+      task.excelPending=pending.size
+      task.warning=undefined
+    })
     const enqueue=async(action:Omit<ExcelAction,'id'>)=>{
       const item={...action,id:randomUUID()}
       await appendFile(excelOutbox,JSON.stringify({action:item})+'\n','utf8')
       pending.set(item.id,item);task.excelPending=pending.size
+      excel.schedule()
     }
-    const flushExcel=async(force=false)=>{
-      if(!pending.size || (!force && (pending.size<100 || syncBlocked))) return
-      const items=[...pending.values()]
-      const started=Date.now()
-      task.message=`正在同步 ${items.length} 项 Excel 状态…`
-      try {
-        const result=await runPipelineChild(process.execPath,['--env-file-if-exists=.env','--experimental-strip-types',path.resolve('features/historical-import/pdf/repair-batch-finalize.ts')],'',JSON.stringify(items))
-        if(result.code!==0 || !result.records.some(record=>record.status==='finalized')) throw new Error(String(result.records.find(record=>record.error)?.error||'Excel 同步失败，PDF 已保留'))
-        await appendFile(excelOutbox,JSON.stringify({done:items.map(item=>item.id)})+'\n','utf8')
-        for(const item of items) pending.delete(item.id)
-        task.excelPending=pending.size;syncBlocked=false;task.warning=undefined
-        log(`Excel 已同步 ${items.length} 项，已核对的 PDF 已清理`)
-      } catch(error) {
-        syncBlocked=true;task.warning=error instanceof Error?error.message:String(error)
-        log(`Excel 同步失败，待重试 ${pending.size} 项：${task.warning}`)
-      } finally {task.timings!.excelMs+=Date.now()-started}
+    // Reconcile the previous task before taking the new workbook snapshot.
+    await excel.flush()
+    task.message='正在核对已完成标记…'
+    const completed=new Set<string>()
+    const past=new Map<string,HistoryRecord>()
+    const legacyHistory=path.join(root,`pipeline-report${suffix}.jsonl`)
+    for(const file of [legacyHistory,pipelineHistory]) {
+      for await(const entry of readJsonLines<HistoryRecord>(file,true)) {
+        if(task.stopping) break
+        const key=`${entry.batch}\0${entry.publication_number}`
+        if(entry.status==='completed' || entry.drawing_status==='replaced' || entry.drawing_status==='already_updated') {
+          completed.add(key)
+          past.delete(key)
+        } else if(file===pipelineHistory && !completed.has(key)) past.set(key,entry)
+      }
     }
-    await flushExcel(true)
-    const past=new Map<string,PipelineRecord>()
-    try {for(const line of (await readFile(pipelineHistory,'utf8')).split('\n').filter(Boolean)) {const r=JSON.parse(line) as PipelineRecord;past.set(`${r.batch}\0${r.publication_number}`,r)}}
-    catch(error) {if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error}
-    const history=new Map<string,Report & {batch?:string;pdf?:string}>()
-    for(const r of await reports()) history.set(`${(r as Report & {batch?:string}).batch}\0${r.publication_number}`,r)
+    // The old SMS replacement journal was keyed only by publication number.
+    // Check marker files only for directories that actually exist.
+    const smsRoot=path.join(root,'sms-updates')
+    const smsDirectories=new Set(await readdir(smsRoot).catch(error=>{
+      if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error
+      return []
+    }))
+    let databaseCompleted:Promise<Set<string>>|undefined
+    const history=new Map<string,PipelineRecord>()
+    let cooldown:Cooldown|undefined
+    for await(const r of readJsonLines<PipelineRecord>(reportPath,true)) {
+      if(task.stopping) break
+      if(r.cooldown) cooldown=r.cooldown
+      if(r.status==='pdf_ready') cooldown=undefined
+      const key=`${r.batch}\0${r.publication_number}`
+      if(!completed.has(key)) history.set(key,r)
+    }
+    if(cooldown) pacer.restore(cooldown)
+    // Partition by a fixed directory snapshot. Even a full network queue cannot
+    // hide a cached PDF near the end of a large candidate workbook.
+    const cached=new Set<string>()
+    for(const file of await readdir(settings.pdfDirectory).catch(error=>{
+      if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error
+      return []
+    })) {
+      if(file.endsWith('.pdf') && numberPattern.test(file.slice(0,-4))) cached.add(file.slice(0,-4))
+    }
     const snapshot=path.join(root,'workbook-candidates.jsonl')
     await snapshotWorkbook(python,snapshot)
     const firstBatch=new Map<string,string>(),ambiguous=new Set<string>()
-    for await(const item of readPipelineSnapshot(snapshot)) {
+    for await(const item of readJsonLines<PipelineItem>(snapshot)) {
       if(task.stopping) break
       if(typeof item.publication_number!=='string'||typeof item.batch!=='string') continue
       const batch=firstBatch.get(item.publication_number)
@@ -570,250 +626,332 @@ export function startContinuousPipeline(input:{delay:number;proxy:string;retry:b
       else firstBatch.set(item.publication_number,item.batch)
     }
     firstBatch.clear()
-    async function* source() {
+    async function* source(local:boolean) {
       const seen=new Set<string>()
-      for(const grant of [true,false]) {
-        for await(const item of readPipelineSnapshot(snapshot)) {
-          if(task.stopping || rateLimited || serviceUnavailable) break
-          if(!numberPattern.test(item.publication_number)||typeof item.batch!=='string'||!Array.isArray(item.image_names)||/B\d?$/.test(item.publication_number)!==grant || seen.has(item.publication_number)) continue
-          const previous=past.get(`${item.batch}\0${item.publication_number}`),status=previous?.status
-          if(item.storage_note==='对象存储中附图不存在' || (status==='storage_missing' && !input.retry)) {
+      const deferred=new Set<string>()
+      for(const grant of [true,false,'retry-storage'] as const) {
+        if(grant==='retry-storage') {
+          if(!deferred.size) break
+          log(`开始重试此前正文清理返回 HTTP 500 的 ${deferred.size} 件专利`)
+        }
+        for await(const item of readJsonLines<PipelineItem>(snapshot)) {
+          if(stopped()) return
+          if(cached.has(item.publication_number)!==local) continue
+          if(!numberPattern.test(item.publication_number)||typeof item.batch!=='string'||!Array.isArray(item.image_names)||seen.has(item.publication_number)) continue
+          const key=`${item.batch}\0${item.publication_number}`
+          if(grant==='retry-storage' ? !deferred.has(key) : /B\d?$/.test(item.publication_number)!==grant) continue
+          let done=item.repair_status==='说明书附图已更新' || completed.has(key)
+          if(!done && smsDirectories.has(item.publication_number)) {
+            try {await stat(path.join(smsRoot,item.publication_number,'completed'));done=true}
+            catch(error) {if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error}
+          }
+          if(done) {
+            if(!ambiguous.has(item.publication_number)) seen.add(item.publication_number)
+            stats.skippedCompleted++
+            continue
+          }
+          const previous=past.get(key)
+          const last=history.get(key)
+          const plan=planStages(item,previous,input,last?.status==='failed' && !wasRateLimited(last) && last.error_code!=='local_pdf_missing' && last.error_code!=='worker_failure')
+          if(!plan.needsWork) {
             if(!ambiguous.has(item.publication_number)) seen.add(item.publication_number)
             continue
           }
-          const smsOnly=isSmsOnlyCandidate(item)
-          const legacySmsFailure=smsOnly && status==='failed' && !!previous?.error?.includes('附图不全属于重名候选')
-          if(status==='completed' || (!smsOnly && item.repair_status==='说明书附图已更新') || (status==='failed' && !input.retry && !legacySmsFailure) || (!status && !input.retry && history.get(`${item.batch}\0${item.publication_number}`)?.status==='failed')) {
-            if(!ambiguous.has(item.publication_number)) seen.add(item.publication_number)
+          if(grant!=='retry-storage' && previous?.sms_status==='failed' && /HTTP status: 500\b/.test(previous.error??'')) {
+            deferred.add(key)
             continue
           }
           seen.add(item.publication_number)
           if(ambiguous.has(item.publication_number)) {task.failed++;log(`${item.publication_number}：跨批次存在相同公开号，请核对后处理`);continue}
-          yield item
+          databaseCompleted??=getCompletedDrawingRepairs()
+          if((await databaseCompleted).has(key)) {stats.skippedCompleted++;continue}
+          if(plan.recheckOriginalPath) log(`${item.publication_number}：旧缺图记录需按原路径重新检查`)
+          if(plan.retryConfiguration) log(`${item.publication_number}：此前修复库未配置，恢复待处理记录`)
+          yield {item,stages:plan.stages}
         }
       }
     }
-    await runPipeline(source(),input.concurrency,()=>!!task.stopping||rateLimited||serviceUnavailable,async item=>{
+    const env=repairEnvironment()
+    const downloader=pdfWorkers<PipelineRecord>(python,true,input.proxy?{...env,HTTP_PROXY:input.proxy,HTTPS_PROXY:input.proxy}:env)
+    const extractor=pdfWorkers<PipelineRecord>(python,false,env)
+    const processItem=async({item,stages}:{item:PipelineItem;stages:Stages})=>{
       const number=item.publication_number,key=`${item.batch}\0${number}`
-      const smsOnly=isSmsOnlyCandidate(item)
-      if(smsOnly) {
-        try {
-          await stat(path.join(root,'sms-updates',number,'completed'))
-          await serial(async()=>{await appendFile(pipelineHistory,JSON.stringify({...item,status:'completed'})+'\n','utf8');task.completed++;log(`${number}：正文图片已有完成记录，已跳过说明书附图`)})
-          return
-        } catch(error) {if((error as NodeJS.ErrnoException).code!=='ENOENT') throw error}
-      }
-      // Check every object to be replaced before any PDF download or extraction.
-      // Keep the checked paths for the update phase so it never repeats HEAD.
-      const checkedOldKeys=new Set<string>()
-      try {
-        task.message=`正在检查旧图片是否存在 ${number}…`
-        const [smsOriginals,drawingKeys]=await Promise.all([
-          getSmsOriginals(number),
-          smsOnly?Promise.resolve([] as string[]):getPatentDrawingKeys(number,item.batch),
-        ])
-        if(smsOriginals.batch!==item.batch) throw new Error('正文图片所属批次与候选名单不一致，请核对')
-        const smsKeys=smsOriginals.images.filter(image=>!image.is_abstract).flatMap(image=>[image.oss_key,image.asset_key].filter((key):key is string=>!!key))
-        const keys=[...new Set([...drawingKeys,...smsKeys])]
-        const missingKeys:string[]=[]
-        for(let i=0;i<keys.length;i+=8) {
-          if(task.stopping||serviceUnavailable) return
-          const group=keys.slice(i,i+8)
-          const exists=await Promise.all(group.map(key=>patentImageExists(key)))
-          group.forEach((key,index)=>{if(exists[index]) checkedOldKeys.add(key);else missingKeys.push(key)})
-        }
-        if(missingKeys.length) {
-          await serial(async()=>{
-            await enqueue({kind:'storage-note',number,batch:item.batch})
-            await appendFile(pipelineHistory,JSON.stringify({...item,status:'storage_missing',missing_keys:missingKeys})+'\n','utf8')
-            task.failed++;log(`${number}：${missingKeys.length} 张旧图片在对象存储中不存在，已跳过下载、提取和替换，待同步 Excel 备注`)
-            await flushExcel()
-          })
-          return
-        }
-      } catch(error) {
+      // Persist both stages at each boundary, including failures after a successful cleanup.
+      const recordStages=(status:string,extra:Record<string,unknown>={})=>appendFile(pipelineHistory,
+        JSON.stringify({...item,...stages,status,storage_scope:'original',...extra})+'\n','utf8')
+      const skipMissingPatent=async(error:unknown)=>{
+        if((error as NodeJS.ErrnoException)?.code!=='REPAIR_PATENT_MISSING') return false
         const message=error instanceof Error?error.message:String(error)
-        const unavailable=/\b503\b|对象存储检查超时/.test(message)
         await serial(async()=>{
-          storageFailures=unavailable?storageFailures+1:0
-          if(storageFailures>=3) serviceUnavailable=true
-          task.failed++;log(`${number}：旧图片存在性检查失败，未下载或提取，${message}`)
-          await appendFile(pipelineHistory,JSON.stringify({...item,status:unavailable?'transient_failure':'failed',error:message})+'\n','utf8')
+          await recordStages('database_missing',{error:message})
+          stats.databaseMissing++
+          log(`${number}：${message}，已跳过`)
         })
-        return
+        return true
       }
-      if(task.stopping||serviceUnavailable) return
-      let ready=history.get(key)
-      if(!['ready',...(smsOnly?['pdf_ready']:[])].includes(ready?.status||'') || ready?.repair_revision!==4) ready=undefined
-      if(smsOnly && ready?.pdf) {try {await stat(ready.pdf)} catch {ready=undefined}}
-      if(!smsOnly) {
-      if(ready?.pdf && path.resolve(ready.pdf)!==path.join(settings.pdfDirectory,`${number}.pdf`)) ready=undefined
-      if(ready?.pdf && ready.manifest) {try {await stat(ready.pdf);await stat(ready.manifest)} catch {ready=undefined}}
+      const recordMissing=async(missingKeys?:string[])=>{
+        stages.drawing_status='storage_missing'
+        if(item.storage_note!=='对象存储中附图不存在') await enqueue({kind:'storage-note',number,batch:item.batch})
+        await recordStages('storage_missing',{missing_keys:missingKeys})
+        stats.drawing.missing++
+        log(`${number}：旧附图缺失${missingKeys?.length ? ' '+missingKeys.length+' 张' : ''}，已跳过替换`)
       }
-      if(!ready?.pdf || (!smsOnly && !ready.manifest)) {
-        await throttle(async()=>{
-          while(lastStart && !task.stopping && !rateLimited && !serviceUnavailable) {
-            const wait=(input.delay-(Date.now()-lastStart)/1000)*1000
-            if(wait<=0) break
-            await new Promise(resolve=>setTimeout(resolve,Math.min(wait,1000)))
-          }
-          lastStart=Date.now()
-        })
-        if(task.stopping||rateLimited||serviceUnavailable) return
-        task.message=`正在下载并提取 ${number}…`
-        let record:PipelineRecord|undefined
-        const downloadStarted=Date.now()
-        try {
-          const run=await runPipelineChild(python,[path.resolve('features/historical-import/pdf/repair-download.py'),'--single-stdin','--limit','1','--delay',String(input.delay),'--ocr',...(smsOnly?['--pdf-only']:[])],input.proxy,JSON.stringify(item))
-          record=run.records.find(r=>r.publication_number===number && (r.status==='ready'||r.status==='pdf_ready'||r.status==='failed')) as PipelineRecord|undefined
-          const measured=record as (PipelineRecord & {timings?:{page_ms?:number;probe_ms?:number;transfer_ms?:number;verify_ms?:number;extract_ms?:number;cached_pdf?:boolean;extract_detail?:{headers_ms?:number;regions_ms?:number;render_ms?:number;clean_ms?:number;save_ms?:number}}})|undefined
-          if(measured?.timings) {
-            const t=measured.timings
-            log(`${number}：下载提取耗时（秒）页面 ${((t.page_ms||0)/1000).toFixed(1)}、链接检查 ${((t.probe_ms||0)/1000).toFixed(1)}、PDF 传输 ${((t.transfer_ms||0)/1000).toFixed(1)}、校验 ${((t.verify_ms||0)/1000).toFixed(1)}、提取 ${((t.extract_ms||0)/1000).toFixed(1)}${t.cached_pdf?'（使用已有 PDF）':''}`)
-            if(t.extract_detail && Object.keys(t.extract_detail).length) {
-              const d=t.extract_detail
-              log(`${number}：附图提取明细（秒）页眉 ${((d.headers_ms||0)/1000).toFixed(1)}、区域划分 ${((d.regions_ms||0)/1000).toFixed(1)}、渲染 ${((d.render_ms||0)/1000).toFixed(1)}、图号清理 ${((d.clean_ms||0)/1000).toFixed(1)}、保存 ${((d.save_ms||0)/1000).toFixed(1)}`)
-            }
-          }
-          if(!record) record={publication_number:number,batch:item.batch,status:'failed',error:String(run.records.find(r=>r.error)?.error||'下载程序未返回结果')}
-        } catch(error) {record={publication_number:number,batch:item.batch,status:'failed',error:error instanceof Error?error.message:String(error)}}
-        finally {task.timings!.downloadMs+=Date.now()-downloadStarted}
-        await serial(async()=>{await appendFile(reportPath,JSON.stringify(record)+'\n','utf8')})
-        if(record.status!==(smsOnly?'pdf_ready':'ready')) {
-          if((record.error||'').includes('429') || (record.error||'').includes('过于频繁')) rateLimited=true
-          await serial(async()=>{
-            task.failed++;log(`${number}：下载或提取失败，${record.error||'请查看运行记录'}`)
-            await appendFile(pipelineHistory,JSON.stringify({...item,status:'failed',error:record.error})+'\n','utf8')
-            if(record.error_code==='no_pdf_link') await enqueue({kind:'pdf-note',number,batch:item.batch,note:'Google Patents 未提供 PDF 链接'})
-            await flushExcel()
-          })
-          return
-        }
-        const old=history.get(key)
-        if(old?.error_code==='no_pdf_link' || old?.error==='Google Patents 页面未提供 PDF 下载链接，无法从该来源提取附图' || old?.error===`Could not find a verified PDF download link for patent ${number}`) await serial(()=>enqueue({kind:'pdf-note',number,batch:item.batch,note:null}))
-        ready=record as Report & {batch?:string;pdf?:string}
+      const recordDrawingFailure=async(message:string,unavailable=false)=>{
+        stages.drawing_status=unavailable?'transient_failure':'failed'
+        await recordStages(stages.drawing_status,{error:message})
+        stats.drawing.failed++
+        task.failed++
       }
-      await updates(async()=>{
-        if(task.stopping||serviceUnavailable) return
-        try {
-          task.message=`正在处理 ${number}…`
-          log(smsOnly?`${number}：PDF 已就绪，开始处理正文图片`:`${number}：PDF 和说明书附图已就绪，开始处理`)
-          let partialReason=''
-          let smsDirectory:string|undefined
-          const smsStarted=Date.now()
+      const checkedOldKeys=new Set<string>()
+      const damaged=new Set<string>()
+      const passed=await checks(async()=>{
+        if(stopped()) return
+        if(stages.sms_status==='pending') {
+          task.message=`正在清理重名正文图片 ${number}…`
+          const started=Date.now()
+          let result:Awaited<ReturnType<typeof deleteDuplicateSms>>
           try {
-          const source=await getSmsReviewSource(number)
-          if(source.originalNames.length) {
-            if(!await loadSmsManifest(number)) {
-              const sms=await runPipelineChild(python,[path.resolve('features/historical-import/pdf/sms-preview.py'),'--pdf',path.join(getRepairPaths().pdfDirectory,`${number}.pdf`),'--publication',number,'--skip-context','--output',path.join(root,'sms-preview',`${number}-${Date.now()}-${randomUUID()}`)],input.proxy)
-              if(sms.code!==0 || !sms.records.some(r=>r.status==='sms_ready')) throw new Error(String(sms.records.find(r=>r.error)?.error||'正文图片提取失败'))
-              log(`${number}：正文图片已提取`)
-            }
-            smsDirectory=(await loadSmsManifest(number))?.directory
-            let plan:Awaited<ReturnType<typeof smsUpdatePlan>>|undefined
-            try {plan=await smsUpdatePlan(number,true)} catch(error) {
-              const reason=error instanceof Error?error.message:String(error)
-              log(`${number}：正文图片跳过，${reason}`)
-              if(!reason.includes('已更新，无需重复更新')) partialReason=reason
-            }
-            if(plan) {
-              const single:Task={mode:'sms-apply',status:'running',number,limit:1,completed:0,failed:0,message:'',logs:[],startedAt:task.startedAt}
-              try {
-                await runSmsUpdate(number,plan.fingerprint,single,true,checkedOldKeys)
-                log(single.logs.join('；'))
-                if(single.logs.some(line=>line.includes('完成标记写入失败'))) throw new Error('正文更新完成标记写入失败，请核对')
-              } catch(error) {
-                partialReason=error instanceof Error?error.message:String(error)
-                if((error as NodeJS.ErrnoException).code==='SMS_STORAGE_MISSING' || /\b503\b|对象存储检查超时|提交结果不确定/.test(partialReason)) throw error
-                log(`${number}：正文图片待处理，${partialReason}；继续处理说明书附图`)
-              }
-            }
-          } else if(smsOnly) throw new Error('候选名单包含正文图片，但数据库没有 SMS 图片记录，请核对')
-          else log(`${number}：数据库没有 SMS 正文图片，已跳过`)
-          } finally {task.timings!.smsMs+=Date.now()-smsStarted}
-          if(smsOnly) {
-            if(partialReason) throw new Error(`正文图片待处理：${partialReason}`)
-            await serial(async()=>{await appendFile(pipelineHistory,JSON.stringify({...item,status:'completed'})+'\n','utf8');storageFailures=0;task.completed++;log(`${number}：正文图片处理完成；未更新说明书附图`)})
-            const errors=await cleanupCompletedArtifacts(root,number,{smsDirectory,pdfHash:ready?.pdf_hash,pdfDirectory:settings.pdfDirectory})
-            if(errors.length) log(`${number}：处理文件清理未完成：${errors.join('；')}`)
-            return
-          }
-          log(`${number}：正在更新说明书附图`)
-          const drawingStarted=Date.now()
-          const drawing=await runPipelineChild(process.execPath,['--env-file-if-exists=.env','--experimental-strip-types',path.resolve('features/historical-import/pdf/repair-apply.ts'),'--limit','1','--apply','--defer-finalize','--checked-old-keys-stdin','--publication',number],'',JSON.stringify([...checkedOldKeys]))
-          task.timings!.drawingMs+=Date.now()-drawingStarted
-          if(drawing.records.some(record=>record.error_code==='storage_missing')) {
+            result=await storage.run(()=>deleteDuplicateSms(number,item.batch,item.image_names),
+              ()=>inspectDrawingObject('patents/'+item.batch+'/'+number.slice(2).replace(/[A-Z].*$/,'')+'/SMS_1.JPG'))
+          } catch(error) {
+            if(error instanceof StorageStopped || await skipMissingPatent(error)) return
+            const message=error instanceof Error?error.message:String(error)
             await serial(async()=>{
-              await enqueue({kind:'storage-note',number,batch:item.batch})
-              await appendFile(pipelineHistory,JSON.stringify({...item,status:'storage_missing'})+'\n','utf8')
-              task.failed++;log(`${number}：旧附图在对象存储中不存在，已跳过，待同步 Excel 备注`)
-              await flushExcel()
+              stages.sms_status='failed'
+              await recordStages('transient_failure',{error:message})
+              stats.sms.failed++;task.failed++;log(`${number}：正文重名图片删除失败，${message}`)
             })
             return
+          } finally {task.timings!.smsMs+=Date.now()-started}
+          stages.sms_status='completed'
+          stages.sms_objects=result.objects
+          await serial(async()=>{
+            await enqueue({kind:'sms-mark',number,batch:item.batch})
+            if(result.alreadyCleaned) {
+              stats.sms.alreadyCleaned++
+              log(`${number}：重名正文图已清理，跳过重复删除`)
+            } else {
+              stats.sms.cleaned++;stats.sms.objects+=result.objects
+              log(`${number}：正文清理完成，删除 ${result.removed} 条关联、${result.objects} 个对象`)
+            }
+            if(stages.drawing_status==='pending') await recordStages('pending')
+            else if(stages.drawing_status==='storage_missing') {
+              await recordStages('storage_missing')
+              stats.drawing.missing++
+              log(`${number}：附图缺失，待补齐后重新检查`)
+            } else if(stages.drawing_status==='failed') {
+              await recordStages('failed')
+              stats.partial++;log(`${number}：部分完成，正文已清理，附图仍待修复`)
+            } else {
+              await recordStages('completed')
+              if(result.alreadyCleaned) stats.skippedCompleted++
+              else task.completed++
+              log(`${number}：仅正文候选，无需下载 PDF`)
+            }
+          })
+        } else if(stages.sms_status==='completed') stats.sms.alreadyCleaned++
+        if(stages.drawing_status!=='pending') return
+        // Check every object to be replaced before any PDF download or extraction.
+        // Only damaged or interrupted replacements need another HEAD under lock.
+        try {
+          task.message=`正在检查旧图片是否存在 ${number}…`
+          const keys=[...new Set(await getPatentDrawingKeys(number,item.batch))]
+          const missingKeys:string[]=[]
+          for(let i=0;i<keys.length;i+=8) {
+            if(stopped()) return
+            const group=keys.slice(i,i+8)
+            const states=await Promise.allSettled(group.map(key=>{
+              const inspect=()=>inspectDrawingObject(key)
+              return storage.run(inspect,inspect)
+            }))
+            for(const [index,result] of states.entries()) {
+              if(result.status==='rejected') throw result.reason
+              const key=group[index]
+              if(result.value==='missing' && !await pendingDrawing(key)) {
+                missingKeys.push(key)
+                continue
+              }
+              checkedOldKeys.add(key)
+              if(result.value!=='present') damaged.add(key)
+            }
           }
-          if(drawing.code!==0) throw new Error(drawingFailureDetail(drawing))
-          if(!drawing.records.some(r=>r.status==='applied'||r.status==='skipped_applied')) throw new Error('没有找到可更新的说明书附图记录')
-          if(partialReason) throw new Error(`说明书附图已更新，正文图片待处理：${partialReason}`)
+          if(missingKeys.length) {
+            await serial(()=>recordMissing(missingKeys))
+            return
+          }
+        } catch(error) {
+          if(error instanceof StorageStopped || await skipMissingPatent(error)) return
+          const message=error instanceof Error?error.message:String(error)
+          const unavailable=temporaryStorageError(message)
+          await serial(async()=>{
+            log(`${number}：旧图片存在性检查失败，未下载或提取，${message}`)
+            await recordDrawingFailure(message,unavailable)
+          })
+          return
+        }
+        if(stopped()) return
+        if(damaged.size) log(number+'：发现 '+damaged.size+' 张损坏或待恢复附图，新图核验完成后按原路径替换')
+        return true
+      })
+      if(!passed || stopped()) return
+      let ready=history.get(key)
+      if(ready?.status!=='ready' || ready?.repair_revision!==4) ready=undefined
+
+      if(ready?.pdf && path.resolve(ready.pdf)!==path.join(settings.pdfDirectory,`${number}.pdf`)) ready=undefined
+      if(ready?.pdf && ready.manifest) {try {await stat(ready.pdf);await stat(ready.manifest)} catch {ready=undefined}}
+      if(!ready?.pdf || !ready.manifest) {
+        let verifiedHash:string|undefined
+        const prepare=async(pdfOnly:boolean):Promise<PipelineRecord>=>{
+          const phase=pdfOnly?'下载':'提取'
+          task.message=`正在${phase} ${number}…`
+          const downloadStarted=Date.now()
+          let record:PipelineRecord|undefined
+          try {
+            record=await (pdfOnly?downloader:extractor).run({...item,verified_pdf_hash:verifiedHash})
+            const measured=record as (PipelineRecord & {timings?:{page_ms?:number;probe_ms?:number;transfer_ms?:number;verify_ms?:number;extract_ms?:number;cached_pdf?:boolean;extract_detail?:{headers_ms?:number;regions_ms?:number;render_ms?:number;clean_ms?:number;save_ms?:number}}})|undefined
+            if(measured?.timings) {
+              const t=measured.timings
+              log(`${number}：${phase}耗时（秒）页面 ${((t.page_ms||0)/1000).toFixed(1)}、链接检查 ${((t.probe_ms||0)/1000).toFixed(1)}、PDF 传输 ${((t.transfer_ms||0)/1000).toFixed(1)}、校验 ${((t.verify_ms||0)/1000).toFixed(1)}、提取 ${((t.extract_ms||0)/1000).toFixed(1)}${t.cached_pdf && !verifiedHash?'（使用已有 PDF）':''}`)
+              if(t.extract_detail && Object.keys(t.extract_detail).length) {
+                const d=t.extract_detail
+                log(`${number}：附图提取明细（秒）页眉 ${((d.headers_ms||0)/1000).toFixed(1)}、区域划分 ${((d.regions_ms||0)/1000).toFixed(1)}、渲染 ${((d.render_ms||0)/1000).toFixed(1)}、图号清理 ${((d.clean_ms||0)/1000).toFixed(1)}、保存 ${((d.save_ms||0)/1000).toFixed(1)}`)
+              }
+            }
+          } catch(error) {
+            record={publication_number:number,batch:item.batch,status:'failed',error_code:'worker_failure',
+              error:error instanceof Error?error.message:String(error)}
+          }
+          finally {task.timings!.downloadMs+=Date.now()-downloadStarted}
+          return record
+        }
+        const saveReport=(record:PipelineRecord)=>serial(()=>appendFile(reportPath,JSON.stringify(record)+'\n','utf8'))
+        const failed=async(record:PipelineRecord)=>{
+          await serial(async()=>{
+            log(`${number}：下载或提取失败，${record.error||'请查看运行记录'}`)
+            await recordDrawingFailure(record.error||'下载或提取失败',record.error_code==='local_pdf_missing'||record.error_code==='worker_failure')
+            if(record.error_code==='no_pdf_link') await enqueue({kind:'pdf-note',number,batch:item.batch,note:'Google Patents 未提供 PDF 链接'})
+          })
+        }
+        const hasLocalPdf=await stat(path.join(settings.pdfDirectory,`${number}.pdf`)).then(info=>info.isFile()).catch(()=>false)
+        if(hasLocalPdf) downloads.cached++
+        else {
+          downloads.waiting++
+          const pdf=await network(async()=>{
+            try {
+              while(await pacer.wait(stopped)) {
+                if(stopped()) return
+                const result=await prepare(true)
+                if(!wasRateLimited(result)) {
+                  pacer.finish(result.status==='pdf_ready')
+                  await saveReport(result)
+                  return result
+                }
+                const pause=pacer.limit(number,result.retry_after_seconds)
+                result.cooldown=pause
+                await saveReport(result)
+                stages.drawing_status='rate_limited'
+                await serial(()=>recordStages('rate_limited',{retry_at:pause.until,error:result.error}))
+                stages.drawing_status='pending'
+                log(`${number}：Google 返回 HTTP 429，暂停联网 ${Math.ceil((pause.until-Date.now())/1000)} 秒，随后自动重试。本地 PDF 继续处理`)
+              }
+            } finally {downloads.waiting--}
+          })
+          if(!pdf || stopped()) return
+          if(pdf.status!=='pdf_ready') return failed(pdf)
+          verifiedHash=pdf.pdf_hash
+        }
+        const record=await extracts(async()=>{
+          if(stopped()) return
+          downloads.extracting++
+          try {return await prepare(false)}
+          finally {downloads.extracting--}
+        })
+        if(!record) return
+        await saveReport(record)
+        if(record.status!=='ready') return failed(record)
+        const old=history.get(key)
+        if(old?.error_code==='no_pdf_link' || old?.error==='Google Patents 页面未提供 PDF 下载链接，无法从该来源提取附图' || old?.error===`Could not find a verified PDF download link for patent ${number}`) await serial(()=>enqueue({kind:'pdf-note',number,batch:item.batch,note:null}))
+        ready=record
+      } else downloads.cached++
+      await updates(async()=>{
+        if(stopped()) return
+        downloads.updating++
+        try {
+          task.message=`正在处理 ${number}…`
+          log(`${number}：PDF 和说明书附图已就绪，开始处理`)
+          log(`${number}：正在更新说明书附图`)
+          const drawingStarted=Date.now()
+          const payload={keys:[...checkedOldKeys],damaged:[...damaged],ready:{...ready,candidate_image_names:item.image_names}}
+          const drawing=await storage.run(async()=>{
+            const run=await runPipelineChild(process.execPath,['--env-file-if-exists=.env','--experimental-strip-types',path.resolve('features/historical-import/pdf/repair-apply.ts'),'--limit','1','--apply','--defer-finalize','--checked-old-keys-stdin','--publication',number],'',JSON.stringify(payload))
+            if(run.code!==0 && !run.records.some(record=>record.error_code==='storage_missing')) {
+              throw new Error(drawingFailureDetail(run))
+            }
+            return run
+          },()=>inspectDrawingObject([...checkedOldKeys][0]))
+          task.timings!.drawingMs+=Date.now()-drawingStarted
+          if(drawing.records.some(record=>record.error_code==='storage_missing')) {
+            await serial(()=>recordMissing())
+            return
+          }
+          const applied=drawing.records.find(r=>r.status==='applied' && r.number===number)
+          if(!applied && !drawing.records.some(r=>r.status==='skipped_applied' && Number(r.count)>0)) throw new Error('没有找到可更新的说明书附图记录')
           await serial(async()=>{
             await enqueue({kind:'mark',number,batch:item.batch})
-            await flushExcel()
-            await appendFile(pipelineHistory,JSON.stringify({...item,status:'completed'})+'\n','utf8')
-            storageFailures=0;task.completed++;log(`${number}：处理完成`)
+            stages.drawing_status=applied?'replaced':'already_updated'
+            stages.drawing_images=applied ? Number(applied.pages??checkedOldKeys.size) : 0
+            await recordStages('completed')
+            if(applied) {
+              task.completed++;stats.drawing.replaced++;stats.drawing.images+=stages.drawing_images
+              log(`${number}：已替换 ${stages.drawing_images} 张说明书附图`)
+            } else {
+              stats.drawing.alreadyUpdated++;stats.skippedCompleted++
+              log(`${number}：数据库已更新附图，跳过重复替换`)
+            }
           })
-          const errors=await cleanupCompletedArtifacts(root,number,{manifest:ready?.manifest,smsDirectory})
+          const errors=await cleanupCompletedArtifacts(root,number,{manifest:ready?.manifest})
+            .catch(error=>[error instanceof Error?error.message:String(error)])
           if(errors.length) log(`${number}：处理文件清理未完成：${errors.join('；')}`)
         } catch(error) {
           const message=error instanceof Error?error.message:String(error)
-          if((error as NodeJS.ErrnoException).code==='SMS_STORAGE_MISSING') {
-            await serial(async()=>{
-              await enqueue({kind:'storage-note',number,batch:item.batch})
-              await appendFile(pipelineHistory,JSON.stringify({...item,status:'storage_missing',error:message})+'\n','utf8')
-              task.failed++;log(`${number}：${message}；待同步 Excel 存储备注`)
-              await flushExcel()
-            })
-            return
-          }
-          const unavailable=/\b503\b|对象存储检查超时/.test(message)
+          if(error instanceof StorageStopped) return
+          const unavailable=temporaryStorageError(message) || (damaged.size>0 && /旧图可能已被覆盖|损坏附图删除失败/.test(message) && !message.includes('数据库提交结果不确定'))
           await serial(async()=>{
-            storageFailures=unavailable?storageFailures+1:0
-            if(storageFailures>=3) serviceUnavailable=true
-            task.failed++;log(`${number}：处理失败，${message}`)
-            await appendFile(pipelineHistory,JSON.stringify({...item,status:unavailable?'transient_failure':'failed',error:message})+'\n','utf8')
-            await flushExcel()
+            log(`${number}：附图替换失败，${message}`)
+            await recordDrawingFailure(message,unavailable)
           })
-        }
+        } finally { downloads.updating-- }
       })
-    })
-    await serial(()=>flushExcel(true))
-    task.status=task.stopping?'stopped':task.failed||rateLimited||serviceUnavailable||pending.size?'failed':'completed'
-    task.message=task.stopping?'已停止，正在处理的专利已结束':serviceUnavailable?'对象存储连续异常，任务已暂停；请检查服务后重新启动':rateLimited?'下载请求过于频繁，任务已停止':pending.size?`图片处理结束，${pending.size} 项 Excel 状态待同步`:`任务结束：成功 ${task.completed}，失败 ${task.failed}`
+    }
+    // Bound work in flight separately from the worker limits. The two readers
+    // have disjoint publication numbers and share the same storage/CPU slots.
+    const run=(local:boolean)=>runPipeline(source(local),input.concurrency*2+(local?0:1),stopped,processItem,()=>{aborted=true})
+    excel.schedule()
+    const results=await Promise.allSettled(cached.size?[run(false),run(true)]:[run(false)])
+    await Promise.all([downloader.close(),extractor.close(),excel.finish()])
+    for(const result of results) if(result.status==='rejected') throw result.reason
+    task.status=task.stopping?'stopped':task.failed||pending.size?'failed':'completed'
+    task.message=task.stopping?'已停止，正在处理的专利已结束':pending.size?`图片处理结束，${pending.size} 项 Excel 状态待同步`:`任务结束，成功 ${task.completed} 件，部分完成 ${stats.partial} 件，失败 ${task.failed} 件`
   })().catch(error=>{task.status='failed';task.message='持续处理异常，请查看运行记录';log(error instanceof Error?error.message:String(error))})
   return task
 }
 
-export async function startTask(input: { mode: Mode; number?: string; limit: number; delay: number; proxy: string; retry: boolean; concurrency?:number }) {
+export async function startTask(input: { mode: Mode; number?: string; limit: number; delay: number; proxy: string; retry: boolean; recheckMissing?:boolean; concurrency?:number }) {
   if (store.task?.status === 'running') throw new Error('已有任务正在运行，请等待完成或先停止')
   if (!['preview','download','apply','apply-batch','sms'].includes(input.mode)) throw new Error('任务类型无效')
   if ((input.mode === 'preview' || input.mode === 'apply' || input.mode === 'sms') && (!input.number || !numberPattern.test(input.number))) throw new Error('请输入完整公开号，例如 CN222254999U')
   if (!Number.isInteger(input.limit) || (input.mode!=='download' && (input.limit < 1 || input.limit > 10000)) || (input.mode==='download' && input.limit<0) || !Number.isFinite(input.delay) || input.delay < 0) throw new Error('手动批量数量需为 1 至 10000，间隔需为非负数')
   if (input.proxy && !/^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/.test(input.proxy)) throw new Error('代理请输入本机 HTTP 地址，例如 http://127.0.0.1:7897')
-  if(input.mode==='download') return startContinuousPipeline({delay:input.delay,proxy:input.proxy,retry:input.retry,concurrency:input.concurrency??2})
-  if(input.mode==='sms') {
-    const source=await getSmsReviewSource(input.number!)
-    if(!source.originalNames.length) throw new Error('数据库中没有该专利的 SMS 正文图片，无需提取')
-    if(getTask()?.status==='running') throw new Error('已有任务正在运行，请等待完成或先停止')
-  }
+  if(input.mode==='download') return startContinuousPipeline({delay:input.delay,proxy:input.proxy,retry:input.retry,recheckMissing:input.recheckMissing,concurrency:input.concurrency??4})
+  if(input.mode==='sms') throw new Error('正文图片提取已停用，请使用持续任务删除候选名单中的重名正文图片')
   const isDownload = input.mode === 'preview'
-  const isPython = isDownload || input.mode === 'sms'
-  const command = isPython ? (process.env.PDF_PYTHON || path.resolve('.venv-pdf', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')) : process.execPath
-  const args = input.mode === 'sms'
-    ? [path.resolve('features/historical-import/pdf/sms-preview.py'), '--pdf', path.join(getRepairPaths().pdfDirectory,`${input.number}.pdf`), '--publication', input.number!, '--download-if-missing', '--output', path.join(root,'sms-preview',`${input.number}-${Date.now()}-${randomUUID()}`)]
-    : isDownload
-    ? [path.resolve('features/historical-import/pdf/repair-download.py'), '--limit', String(input.mode === 'preview' ? 1 : input.limit), '--delay', String(input.delay), '--ocr', ...(input.mode === 'preview' ? ['--publication', input.number!] : []), ...(input.retry ? ['--retry-failed'] : [])]
+  const command = isDownload ? (process.env.PDF_PYTHON || path.resolve('.venv-pdf', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')) : process.execPath
+  const args = isDownload
+    ? [path.resolve('features/historical-import/pdf/repair-download.py'), '--limit', '1', '--delay', String(input.delay), '--ocr', '--publication', input.number!, ...(input.retry ? ['--retry-failed'] : [])]
     : ['--env-file-if-exists=.env', '--experimental-strip-types', path.resolve('features/historical-import/pdf/repair-apply.ts'), '--limit', String(input.mode === 'apply' ? 1 : input.limit), '--apply', ...(input.mode === 'apply' ? ['--publication', input.number!] : [])]
-  const task: Task = { mode: input.mode, status:'running', number: input.number, limit: input.mode === 'preview' || input.mode === 'apply' || input.mode === 'sms' ? 1 : input.limit, completed:0, failed:0, message:'正在启动…', logs:[], startedAt:new Date().toISOString() }
+  const task: Task = { mode: input.mode, status:'running', number: input.number, limit: input.mode === 'preview' || input.mode === 'apply' ? 1 : input.limit, completed:0, failed:0, message:'正在启动…', logs:[], startedAt:new Date().toISOString() }
   store.task = task
-  const child = spawn(command, args, { cwd: process.cwd(), windowsHide:true, env: { ...repairEnvironment(), PYTHONUTF8:'1', ...(isPython && input.proxy ? {HTTP_PROXY:input.proxy, HTTPS_PROXY:input.proxy} : {}) }, stdio:['ignore','pipe','pipe'] })
+  const child = spawn(command, args, { cwd: process.cwd(), windowsHide:true, env: { ...repairEnvironment(), PYTHONUTF8:'1', ...(isDownload && input.proxy ? {HTTP_PROXY:input.proxy, HTTPS_PROXY:input.proxy} : {}) }, stdio:['ignore','pipe','pipe'] })
   store.child = child
   let finished = false
   const readyNumbers = new Set<string>()
@@ -821,6 +959,7 @@ export async function startTask(input: { mode: Mode; number?: string; limit: num
   const processLine = (line: string) => {
     try {
       const r = JSON.parse(line) as { status?:string; publication_number?:string; number?:string; error?:string; removed?:number; retained?:number; count?:number; oversized?:number; reused?:number; candidates?:number; needs_review?:number }
+      if (r.status === 'rate_limited') {task.message='Google 请求过于频繁，请稍后重试';task.logs.push(task.message);return}
       if (r.status === 'failed') { task.failed++; task.logs.push(`${r.publication_number || r.number || '专利'}：处理失败${r.error ? `，${r.error}` : ''}`) }
       else if (r.status === 'ready' || r.status === 'applied') { task.completed++; if(r.status==='ready' && r.publication_number) readyNumbers.add(r.publication_number); task.logs.push(`${r.publication_number || r.number || '专利'}：${r.status === 'ready' ? '已提取说明书附图' : '已更新'}${r.reused ? `，${r.reused} 张复用摘要图` : ''}${r.oversized ? `，${r.oversized} 张超过 40 KB` : ''}`) }
       else if (r.status === 'already_applied') task.logs.push(`${r.number}：已更新`)
@@ -832,7 +971,7 @@ export async function startTask(input: { mode: Mode; number?: string; limit: num
       else if (r.status === 'old_images_cleaned') task.logs.push(`${r.number}：已清理 ${r.removed ?? 0} 张旧附图${r.retained ? `，${r.retained} 张仍被引用，已保留` : ''}`)
       else if (r.status === 'finalize_failed') { task.warning = r.error || 'Excel 标记或 PDF 清理失败'; task.logs.push(task.warning) }
       task.message = task.warning || `已完成 ${task.completed}，失败 ${task.failed}`
-    } catch { if (line.includes('429')) task.message='请求过于频繁，任务已停止'; else if (line.includes('没有需要处理') || line.includes('没有符合条件')) task.message=line }
+    } catch { if (line.includes('没有需要处理') || line.includes('没有符合条件')) task.message=line }
     if (task.logs.length > 50) task.logs.shift()
   }
   createInterface({ input: child.stdout! }).on('line', processLine)
@@ -849,52 +988,6 @@ export async function startTask(input: { mode: Mode; number?: string; limit: num
           if (await preview(task.number)) { task.completed=1;readyNumbers.add(task.number);task.logs.push(`${task.number}：已读取现有说明书附图`) }
           else {done('failed','名单中没有可预览结果，请核对公开号或重新下载');return}
         } catch {done('failed','预览结果无效，请重新提取');return}
-      }
-      if(isDownload && readyNumbers.size) {
-        task.message='正在提取正文图片…'
-        let updateInterrupted=false
-        await runCombinedSms([...readyNumbers],{
-          stopped:()=>!!task.stopping || updateInterrupted,
-          hasSms:async number=>(await getSmsReviewSource(number)).originalNames.length>0,
-          failed:()=>{task.completed=Math.max(0,task.completed-1);task.failed++},
-          log:message=>{task.logs.push(message);if(task.logs.length>50) task.logs.shift()},
-          afterExtract:async number=>{
-            if(task.mode!=='download' || task.stopping) return
-            let plan:Awaited<ReturnType<typeof smsUpdatePlan>>
-            try {plan=await smsUpdatePlan(number,true)}
-            catch(error) {task.logs.push(`${number}：跳过正文自动更新，${error instanceof Error?error.message:String(error)}`);return}
-            const single:Task={mode:'sms-apply',status:'running',number,limit:1,completed:0,failed:0,message:'',logs:[],startedAt:task.startedAt}
-            try {
-              task.message=`正在自动更新 ${number} 的正文图片…`
-              await runSmsUpdate(number,plan.fingerprint,single,true)
-              task.logs.push(...single.logs)
-              if(single.logs.some(line=>line.includes('完成标记写入失败'))) {updateInterrupted=true;task.failed++;task.completed=Math.max(0,task.completed-1)}
-            } catch(error) {
-              updateInterrupted=true;task.failed++;task.completed=Math.max(0,task.completed-1)
-              task.logs.push(`${number}：正文自动更新中断，${error instanceof Error?error.message:String(error)}；请检查后重试`)
-            }
-          },
-          extract:number=>new Promise((resolve,reject)=>{
-            if(task.mode==='download') {
-              // Continuous runs do not replace an existing review snapshot.
-              void loadSmsManifest(number).then(existing=>{
-                if(existing) {resolve('已有正文候选，已保留核对结果');return}
-                launch()
-              }).catch(reject)
-            } else launch()
-            function launch() {
-              if(task.stopping) {resolve('已停止');return}
-              const smsArgs=[path.resolve('features/historical-import/pdf/sms-preview.py'),'--pdf',path.join(getRepairPaths().pdfDirectory,`${number}.pdf`),'--publication',number,'--download-if-missing','--output',path.join(root,'sms-preview',`${number}-${Date.now()}-${randomUUID()}`)]
-              const sms=spawn(command,smsArgs,{cwd:process.cwd(),windowsHide:true,env:{...repairEnvironment(),PYTHONUTF8:'1',...(input.proxy?{HTTP_PROXY:input.proxy,HTTPS_PROXY:input.proxy}:{})},stdio:['ignore','pipe','pipe']})
-              store.child=sms
-              let result='',detail='',settled=false
-              createInterface({input:sms.stdout!}).on('line',line=>{try {const parsed=JSON.parse(line);if(parsed.status==='sms_ready') result=`已提取 ${parsed.candidates ?? 0} 个正文图片候选${parsed.needs_review ? `，${parsed.needs_review} 个需人工检查` : ''}`} catch {/* Ignore non-JSON output. */}})
-              createInterface({input:sms.stderr!}).on('line',line=>{try {const parsed=JSON.parse(line);if(parsed.error) detail=String(parsed.error)} catch {/* Ignore diagnostic text. */}})
-              sms.once('error',error=>{if(!settled){settled=true;reject(error)}})
-              sms.once('close',exitCode=>{if(settled)return;settled=true;store.child=null;if(exitCode!==0) reject(new Error(detail||'请检查 PDF 和提取环境'));else if(!result) reject(new Error('未生成正文图片提取结果'));else resolve(result)})
-            }
-          }),
-        })
       }
       if(task.stopping) done('stopped','任务已停止，已完成结果仍保留')
       else if(task.failed || code!==0) done('failed',`任务结束：成功 ${task.completed}，失败 ${task.failed}，请查看运行记录`)

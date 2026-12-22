@@ -27,7 +27,7 @@ function optionalApplication(value?: string | null) {
   }
 }
 
-const completeSql = `NULLIF(btrim(p.title),'') IS NOT NULL AND NULLIF(p.pub_date,'') IS NOT NULL
+export const completeSql = `NULLIF(btrim(p.title),'') IS NOT NULL AND NULLIF(p.pub_date,'') IS NOT NULL
   AND NULLIF(p.app_number,'') IS NOT NULL
   AND p.description IS NOT NULL AND regexp_replace(p.description::text,'[[:space:]]','','g') NOT IN ('null','{}','""','{"embodiment":""}')
   AND p.claims IS NOT NULL AND regexp_replace(p.claims::text,'[[:space:]]','','g') NOT IN ('null','[]','{}','""')
@@ -106,6 +106,7 @@ export async function publishRecord(
   upload: typeof putPatentImage,
   identityRetry = 0,
   deferredBatches?: Set<string>,
+  transaction?: pg.PoolClient,
 ) {
   if (record.status !== 'ready') throw new Error('不完整的文献不能发布')
   const stage = config.stage || 'all'
@@ -179,10 +180,16 @@ export async function publishRecord(
       }),
     )
     .digest('hex')
-  const client = await pool.connect()
+  const client = transaction ?? await pool.connect()
+  const commit = () => client.query(transaction ? 'RELEASE SAVEPOINT image_record' : 'COMMIT')
+  const rollback = async () => {
+    if (!transaction) return client.query('ROLLBACK')
+    await client.query('ROLLBACK TO SAVEPOINT image_record')
+    await client.query('RELEASE SAVEPOINT image_record')
+  }
   let removed = 0
   try {
-    await client.query('BEGIN')
+    await client.query(transaction ? 'SAVEPOINT image_record' : 'BEGIN')
     const prior = await client.query<{ app_number: string | null }>(
       `SELECT app_number FROM cnipa.patent WHERE doc_number=ANY($1::text[]) AND kind=$2 AND COALESCE(pub_country,'CN')='CN'`,
       [[digits, `CN${digits}`, record.publication], record.kind],
@@ -226,9 +233,9 @@ export async function publishRecord(
       throw new Error('同一公开号的申请号冲突，请核对基础信息')
     if (storedApplication && storedApplication !== application) {
       // Metadata was filled between the initial read and publication lock. Retry with the known application.
-      await client.query('ROLLBACK')
       if (identityRetry >= 2)
         throw new Error('基础信息正在更新，请重新预览后重试')
+      await rollback()
       return publishRecord(
         pool,
         { ...record, application: `CN${storedApplication}` },
@@ -237,6 +244,7 @@ export async function publishRecord(
         upload,
         identityRetry + 1,
         deferredBatches,
+        transaction,
       )
     }
     const storedDate = (existing?.pub_date || '').replace(
@@ -273,12 +281,12 @@ export async function publishRecord(
         [application],
       )
       if (grant.rowCount) {
-        await client.query('COMMIT')
+        await commit()
         return { skipped: true, removed: 0 }
       }
     }
     if (old.rows[0]?.fingerprint === fingerprint) {
-      await client.query('COMMIT')
+      await commit()
       return { skipped: true, removed: 0 }
     }
     if (batch)
@@ -479,15 +487,15 @@ export async function publishRecord(
         WHERE batch_code=$1 AND ftp_folder IS NULL`,
           [affectedBatch],
         )
-    await client.query('COMMIT')
+    await commit()
     for (const affectedBatch of affectedBatches)
       deferredBatches?.add(affectedBatch)
     return { skipped: false, removed }
   } catch (error) {
-    await client.query('ROLLBACK')
+    await rollback()
     throw error
   } finally {
-    client.release()
+    if (!transaction) client.release()
   }
 }
 

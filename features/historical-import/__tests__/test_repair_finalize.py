@@ -35,16 +35,16 @@ class FinalizeTests(unittest.TestCase):
         storage = {('CN221220117U', 'batch-b')}
         with patch.object(module, 'update_workbook', return_value=(2, set(notes) | storage)) as update:
             result = module.finalize([], notes, storage)
-        update.assert_called_once_with(set(), notes, storage)
+        update.assert_called_once_with(set(), notes, storage, None)
         self.assertEqual(result['deleted'], 0)
         self.assertEqual(result['marked'], 0)
 
     def test_reads_candidates_directly_from_workbook_rows(self):
         rows = list(module.iter_candidate_rows(io.BytesIO(workbook_xml())))
-        self.assertEqual(rows[0], {'publication_number': 'CN222254999U', 'batch': 'batch-a', 'image_names': ['FT_1.JPG'], 'repair_status': '', 'storage_note': ''})
+        self.assertEqual(rows[0], {'publication_number': 'CN222254999U', 'batch': 'batch-a', 'image_names': ['FT_1.JPG'], 'repair_status': '', 'storage_note': '', 'sms_cleanup_status': ''})
         self.assertEqual(len(rows), 2)
 
-    def test_storage_note_survives_later_status_and_pdf_note_updates(self):
+    def test_successful_replacement_clears_its_missing_note(self):
         target = io.BytesIO()
         module.rewrite_sheet(io.BytesIO(workbook_xml()), target, set(), storage_notes={('CN222254999U', 'batch-a')})
         candidates=list(module.iter_candidate_rows(io.BytesIO(target.getvalue())))
@@ -53,8 +53,30 @@ class FinalizeTests(unittest.TestCase):
         self.assertIn(b'autoFilter ref="A1:G3"', target.getvalue())
         again = io.BytesIO()
         module.rewrite_sheet(io.BytesIO(target.getvalue()), again, {('CN222254999U', 'batch-a')}, {('CN221220117U', 'batch-b'): module.NO_PDF})
-        self.assertIn('对象存储中附图不存在'.encode(), again.getvalue())
+        self.assertNotIn('对象存储中附图不存在'.encode(), again.getvalue())
         self.assertIn(module.NO_PDF.encode(), again.getvalue())
+
+    def test_sms_status_has_its_own_column_and_never_marks_drawings(self):
+        key = {('CN222254999U', 'batch-a')}
+        target = io.BytesIO()
+        module.rewrite_sheet(io.BytesIO(workbook_xml()), target, set(), storage_notes=key, sms_marks=key)
+        row = next(module.iter_candidate_rows(io.BytesIO(target.getvalue())))
+        self.assertEqual(row['sms_cleanup_status'], module.SMS_MARK)
+        self.assertEqual(row['repair_status'], '')
+        self.assertTrue(row['storage_note'])
+        again = io.BytesIO()
+        module.rewrite_sheet(io.BytesIO(target.getvalue()), again, key)
+        row = next(module.iter_candidate_rows(io.BytesIO(again.getvalue())))
+        self.assertEqual(row['sms_cleanup_status'], module.SMS_MARK)
+        self.assertEqual(row['repair_status'], module.MARK)
+        self.assertEqual(row['storage_note'], '')
+        self.assertIn(b'autoFilter ref="A1:H3"', again.getvalue())
+        self.assertNotIn(b'r="H3"', again.getvalue())
+
+    def test_preserves_unrelated_column_h(self):
+        xml = workbook_xml().replace(b'</row><row r="2">', cell('H1', '用户备注').encode() + b'</row><row r="2">')
+        with self.assertRaisesRegex(ValueError, 'H 列已有其他内容'):
+            module.rewrite_sheet(io.BytesIO(xml), io.BytesIO(), set(), sms_marks={('CN222254999U', 'batch-a')})
 
     def test_marks_exact_publication_and_batch_and_preserves_other_rows(self):
         target = io.BytesIO()

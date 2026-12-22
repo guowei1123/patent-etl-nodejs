@@ -25,6 +25,7 @@ describe('oss client patent images', () => {
     process.env.IMAGE_UPLOAD_TIMEOUT_MS = '10'
     delete process.env.OBJECT_STORAGE_TYPE
     delete process.env.MINIO_HISTORY_ENDPOINT
+    delete process.env.PATENT_D_IMPORT_ROOT
   })
 
   it('routes only historical keys to the independent MinIO instance', async () => {
@@ -45,6 +46,23 @@ describe('oss client patent images', () => {
     const { patentImageExists } = await import('../oss-client')
     await expect(patentImageExists('key.jpg')).resolves.toBe(true)
   })
+  it('D盘导入继续加前缀，附图修复明确使用原路径',async()=>{
+    vi.stubEnv('PATENT_D_IMPORT_ROOT','D:/import')
+    try {
+      ossMock.head.mockResolvedValue({status:200})
+      ossMock.put.mockResolvedValue({})
+      const {storageObjectKey,patentImageExists,putPatentImage}=await import('../oss-client')
+      const key='patents/batch/1234567/FT_1.JPG'
+      expect(storageObjectKey(key)).toBe(`d-import/${key}`)
+      expect(storageObjectKey(key,{originalPath:true})).toBe(key)
+      await patentImageExists(key,{originalPath:true})
+      expect(ossMock.head.mock.lastCall?.[0]).toBe(key)
+      await putPatentImage(key,Buffer.from('new'),'image/jpeg',{originalPath:true})
+      expect(ossMock.put.mock.lastCall?.[0]).toBe(key)
+      await patentImageExists(key)
+      expect(ossMock.head.mock.lastCall?.[0]).toBe(`d-import/${key}`)
+    } finally {vi.unstubAllEnvs()}
+  })
 
   it('returns false when OSS reports a missing image', async () => {
     const error = new Error('missing') as Error & { status: number }
@@ -61,6 +79,8 @@ describe('oss client patent images', () => {
     process.env.MINIO_ACCESS_KEY = 'test'
     process.env.MINIO_SECRET_KEY = 'test'
     process.env.MINIO_BUCKET_NAME = 'bucket'
+    const destroy = vi.fn()
+    minioMock.setRequestOptions.mockImplementationOnce(({agent}) => {agent.destroy=destroy})
     minioMock.statObject.mockImplementation(() => new Promise(() => {}))
     vi.useFakeTimers()
     try {
@@ -69,7 +89,7 @@ describe('oss client patent images', () => {
       const assertion = expect(result).rejects.toThrow('对象存储检查超时')
       await vi.advanceTimersByTimeAsync(15000)
       await assertion
-      expect(minioMock.setRequestOptions.mock.lastCall?.[0].signal.aborted).toBe(true)
+      expect(destroy).toHaveBeenCalledOnce()
     } finally { vi.useRealTimers() }
   })
 

@@ -7,10 +7,10 @@ export type MetadataOutcome = {
   error?: unknown
 }
 
-// Split only after the failed batch has rolled back. Preserve source order for grant cleanup.
+// Split unexpected batch failures only after rollback. Null results have had no write.
 export async function* publishMetadataChunks(
   records: ImportRecord[],
-  batch: (records: ImportRecord[]) => Promise<PublishResult[]>,
+  batch: (records: ImportRecord[]) => Promise<(PublishResult | null)[]>,
   individual: (record: ImportRecord) => Promise<PublishResult>,
   checkCancellation: () => Promise<void>,
 ): AsyncGenerator<MetadataOutcome> {
@@ -20,15 +20,17 @@ export async function* publishMetadataChunks(
     for (const record of records) yield { record }
     return
   }
-  try {
-    const results = await batch(ready)
-    let index = 0
-    for (const record of records) {
-      yield {
-        record,
-        result: record.status === 'ready' ? results[index++] : undefined,
-      }
+  async function publishOne(record: ImportRecord): Promise<MetadataOutcome> {
+    try {
+      return { record, result: await individual(record) }
+    } catch (error) {
+      return { record, error }
     }
+  }
+
+  let results: (PublishResult | null)[]
+  try {
+    results = await batch(ready)
   } catch (error) {
     // Availability/permission failures are not bad input rows; do not fan out retries.
     const code = (error as { code?: string })?.code || ''
@@ -48,11 +50,24 @@ export async function* publishMetadataChunks(
       )
       return
     }
-    try {
-      yield { record: records[0], result: await individual(records[0]) }
-    } catch (error) {
-      yield { record: records[0], error }
+    yield await publishOne(records[0])
+    return
+  }
+  const lastResolved = results.findLastIndex((result) => result !== null)
+  let index = 0
+  for (const record of records) {
+    if (record.status !== 'ready') {
+      yield { record }
+      continue
     }
+    const result = results[index]
+    if (result) yield { record, result }
+    else {
+      // Finish reporting already committed rows in source order before honoring a stop.
+      if (index > lastResolved) await checkCancellation()
+      yield await publishOne(record)
+    }
+    index++
   }
 }
 

@@ -253,7 +253,7 @@ class HistoryPrepareTests(unittest.TestCase):
         root, config, output = self.stage_fixture('stage-shared-text')
         source = root / 'combined.parquet'
         with duckdb.connect() as engine:
-            engine.sql('SELECT \'CN1577321B\' AS pub, \'说明书内容\' AS description, \'权利要求内容\' AS "权利要求书"').write_parquet(str(source))
+            engine.sql('SELECT \'1577321b\' AS pub, \'说明书内容\' AS description, \'权利要求内容\' AS "权利要求书"').write_parquet(str(source))
         config.update(stage='text', excelPath='', descriptionPath=str(source), claimsPath=str(source),
                       descriptionText='description', claimsText='权利要求', pdfPath='')
         sources = prepare.inspect(config)

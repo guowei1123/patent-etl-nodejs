@@ -65,61 +65,22 @@ describe('附图修复接口',()=>{
     expect(r.headers.get('content-type')).toBe('image/png')
     expect(service.preview).toHaveBeenCalledWith('CN222254999U',3)
   })
-  it('正文 SMS 图片使用 JPEG 内容类型',async()=>{
-    service.smsPreview.mockResolvedValue({content:Buffer.from('image')})
-    const r=await GET(new NextRequest('http://localhost:3000/api/patent-image-repair?type=sms&number=CN118504808B&image=0'))
-    expect(r.status).toBe(200)
-    expect(r.headers.get('content-type')).toBe('image/jpeg')
-    expect(service.smsPreview).toHaveBeenCalledWith('CN118504808B',0)
+  it.each(['sms','sms-plan','sms-position-plan','sms-batch-plan'])('关闭旧正文读取和预检入口 %s',async type=>{
+    const r=await GET(new NextRequest(`http://localhost:3000/api/patent-image-repair?type=${type}&number=CN1234567B`))
+    expect(r.status).toBe(400)
+    expect((await r.json()).error).toContain('已停用')
+    expect(service.smsPreview).not.toHaveBeenCalled()
   })
-  it('允许启动正文 SMS 提取任务',async()=>{
-    service.startTask.mockReturnValue({status:'running'})
-    const body={mode:'sms',number:'CN118504808B',limit:1,delay:3,proxy:'',retry:false}
-    const r=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}))
-    expect(r.status).toBe(200)
-    expect(service.startTask).toHaveBeenCalledWith(body)
-  })
-  it('保存单条 SMS 核对结果',async()=>{
-    const body={action:'sms_review',number:'CN118504808B',name:'SMS_1.JPG',candidateIndex:0,manifestHash:'a'.repeat(64),descriptionHash:'b'.repeat(64)}
-    const r=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}))
-    expect(r.status).toBe(200)
-    expect(service.saveSmsReview).toHaveBeenCalledWith(body)
-  })
-  it('批量保存 SMS 核对结果',async()=>{
-    const body={action:'sms_review_batch',number:'CN118504808B',entries:[{name:'SMS_1.JPG',candidateIndex:0}],manifestHash:'a'.repeat(64),descriptionHash:'b'.repeat(64)}
-    service.saveSmsReviews.mockResolvedValue({confirmed:1})
-    const r=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}))
-    expect(r.status).toBe(200)
-    expect(service.saveSmsReviews).toHaveBeenCalledWith(body)
-    expect((await r.json()).data.confirmed).toBe(1)
-  })
-  it('返回 SMS 旧对象预检清单',async()=>{
-    service.smsUpdatePlan.mockResolvedValue({oldKeys:['patents/batch/123/SMS_1.JPG'],count:1,fingerprint:'a'.repeat(64)})
-    const r=await GET(new NextRequest('http://localhost:3000/api/patent-image-repair?type=sms-plan&number=CN1234567B'))
-    expect(r.status).toBe(200)
-    expect(service.smsUpdatePlan).toHaveBeenCalledWith('CN1234567B')
-  })
-  it('更新请求必须提供预检指纹',async()=>{
-    const r=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'sms_apply',number:'CN1234567B',fingerprint:'invalid'})}))
+  it.each(['sms_review','sms_review_batch','sms_position_apply','sms_apply','sms_batch_apply'])('关闭旧正文操作 %s',async action=>{
+    const r=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action})}))
     expect(r.status).toBe(400)
     expect(service.startSmsUpdate).not.toHaveBeenCalled()
+    expect(service.startSmsBatchUpdate).not.toHaveBeenCalled()
   })
-  it('通过预检指纹启动 SMS 更新任务',async()=>{
-    service.startSmsUpdate.mockReturnValue({status:'running'})
-    const body={action:'sms_apply',number:'CN1234567B',fingerprint:'a'.repeat(64)}
+  it('拒绝正文图片提取任务',async()=>{
+    const body={mode:'sms',number:'CN1234567B',limit:1,delay:0,proxy:'',retry:false}
     const r=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}))
-    expect(r.status).toBe(200)
-    expect(service.startSmsUpdate).toHaveBeenCalledWith(body.number,body.fingerprint)
-  })
-  it('预检并启动 SMS 批量更新',async()=>{
-    service.smsBatchUpdatePlan.mockResolvedValue({items:[],skipped:[]})
-    const preflight=await GET(new NextRequest('http://localhost:3000/api/patent-image-repair?type=sms-batch-plan&limit=5'))
-    expect(preflight.status).toBe(200)
-    expect(service.smsBatchUpdatePlan).toHaveBeenCalledWith(5)
-    service.startSmsBatchUpdate.mockReturnValue({status:'running'})
-    const body={action:'sms_batch_apply',items:[{number:'CN1234567B',fingerprint:'a'.repeat(64)}]}
-    const response=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}))
-    expect(response.status).toBe(200)
-    expect(service.startSmsBatchUpdate).toHaveBeenCalledWith(body.items)
+    expect(r.status).toBe(400)
+    expect(service.startTask).not.toHaveBeenCalled()
   })
 })

@@ -44,6 +44,15 @@ function getClient(): Redis {
   return client
 }
 
+/** 供其他模块复用同一个 Redis 连接，避免重复建连。 */
+export async function getRedisClassificationClient(): Promise<Redis> {
+  const client = getClient()
+  if (client.status === 'wait' || client.status === 'end') {
+    await client.connect()
+  }
+  return client
+}
+
 export function isRedisClassificationsConfigured(): boolean {
   return (
     process.env.CLASSIFICATION_STORE === 'redis' && !!process.env.REDIS_URL
@@ -75,7 +84,7 @@ export async function testRedisConnection(): Promise<{
   }
 }
 
-function parseJsonToRow(jsonStr: string): ClassificationRow | null {
+export function parseJsonToRow(jsonStr: string): ClassificationRow | null {
   try {
     const obj = JSON.parse(jsonStr) as Record<string, unknown>
     const code_norm = obj.code_norm as string

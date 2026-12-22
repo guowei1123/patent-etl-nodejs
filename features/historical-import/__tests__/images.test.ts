@@ -33,6 +33,32 @@ async function fixture(differentSize = false) {
   return { manifest, contents }
 }
 describe('复用摘要附图匹配器', () => {
+  it('每件专利最多并发上传八张图，并等待最后一组完成', async () => {
+    const { manifest } = await fixture()
+    const contents = Array.from({ length: 10 }, (_, i) => Buffer.from([i]))
+    manifest.images = contents.map((content, i) => ({
+      ...manifest.images[1],
+      file_name: `CN1577321B_drawing_${String(i + 1).padStart(3, '0')}.png`,
+      content_hash: createHash('sha256').update(content).digest('hex'),
+    }))
+    const query = async (sql: string) => ({
+      rows: sql.startsWith('INSERT INTO cnipa.image_asset') ? [{ id: 'asset' }] : [],
+      rowCount: 0,
+    })
+    let active = 0
+    let peak = 0
+    const upload = vi.fn(async () => {
+      peak = Math.max(peak, ++active)
+      await Promise.resolve()
+      active--
+    })
+    await publishImages({ query } as unknown as pg.PoolClient, 'patent',
+      'HIST-20080101-B', manifest, contents, upload, 'job')
+    expect(upload).toHaveBeenCalledTimes(10)
+    expect(peak).toBe(8)
+    expect(active).toBe(0)
+  })
+
   it('相同摘要与说明书图只上传一个对象，保留两个用途关联', async () => {
     const { manifest, contents } = await fixture()
     const query = vi.fn(async (sql: string) => ({

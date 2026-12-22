@@ -30,11 +30,24 @@ export function preservesDrawingDetail(reference:Buffer, candidate:Buffer, width
   return true
 }
 
-/** Search JPEG qualities and retain the smallest candidate passing detail checks. */
-export async function encodeRepairJpeg(source: Buffer) {
+/** Continuous repair uses the first verified encoding, manual repair minimizes file size. */
+export async function encodeRepairJpeg(source: Buffer, fast=false) {
   const metadata = await sharp(source).metadata()
   if(!metadata.width || !metadata.height) throw new Error('无法读取图片尺寸')
   const reference=await sharp(source).flatten({ background:'#ffffff' }).toColourspace('srgb').removeAlpha().raw().toBuffer()
+  if(fast) {
+    // Decode the PNG only once. Always compare against RGB, including colored diagrams.
+    const {width,height}=metadata
+    for(const quality of [35,60,85,96,100]) {
+      const content=await sharp(reference,{raw:{width,height,channels:3}})
+        .jpeg({quality,chromaSubsampling:'4:4:4'}).toBuffer()
+      const pixels=await sharp(content).toColourspace('srgb').removeAlpha().raw().toBuffer()
+      if(preservesDrawingDetail(reference,pixels,width,height)) {
+        return {content,quality,targetReached:content.length<=TARGET_BYTES,hash:createHash('sha256').update(content).digest('hex')}
+      }
+    }
+    // Unusual images can still benefit from the full search below.
+  }
   let selected: {content:Buffer;quality:number}|undefined
   let neutral=true
   for(let i=0;i<reference.length;i+=3) if(reference[i]!==reference[i+1] || reference[i]!==reference[i+2]) {neutral=false;break}

@@ -2,6 +2,16 @@ import { describe, expect, it } from 'vitest'
 import { boundedQueue, runPipeline, serialQueue } from './pipeline'
 
 describe('逐件流水线',()=>{
+  it('读取中断时唤醒等待的队列，并等待已启动的操作结束',async()=>{
+    let aborted=false,finished=false
+    async function* source(){yield 1;throw new Error('读取异常')}
+    const result=runPipeline(source(),2,()=>aborted,async()=>{
+      await new Promise(resolve=>setTimeout(resolve,5))
+      finished=true
+    },()=>{aborted=true})
+    await expect(result).rejects.toThrow('读取异常')
+    expect(aborted && finished).toBe(true)
+  })
   it('并行更新限制为两项，失败后释放名额',async()=>{
     const queue=boundedQueue(2)
     let active=0,max=0

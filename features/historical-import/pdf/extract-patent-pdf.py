@@ -2,6 +2,8 @@
 import argparse
 import datetime
 import hashlib
+import importlib.util
+from functools import lru_cache
 import json
 import re
 import sys
@@ -70,14 +72,20 @@ def pdf_names(source, before_year):
 
 def prepared_pdf_entries(source, before_year, max_bytes, unpacked, targets):
     """Extract selected PDFs to a controlled staging folder before parsing, never extractall."""
-    unpacked = unpacked.resolve()
-    unpacked.mkdir(parents=True, exist_ok=True)
+    if unpacked is not None:
+        unpacked = unpacked.resolve()
+        unpacked.mkdir(parents=True, exist_ok=True)
     def save(stream, archive_path, name, size):
         safe = PurePosixPath(name.replace('\\', '/'))
         if safe.is_absolute() or '..' in safe.parts or ':' in name:
             raise ValueError('压缩包成员路径不安全')
         if size > max_bytes:
             return None
+        if unpacked is None:
+            content = stream.read(max_bytes + 1)
+            if len(content) != size:
+                raise ValueError('压缩包 PDF 长度异常')
+            return content
         archive_id = hashlib.sha256(str(archive_path.resolve()).encode()).hexdigest()[:16]
         member_id = hashlib.sha256(name.encode()).hexdigest()[:16]
         target = unpacked / archive_id / member_id / (patent_number(safe.name) + '.pdf')
@@ -189,6 +197,14 @@ def announcement_batch(date, number):
     return prefix + '-' + date.replace('-', '')
 
 
+@lru_cache(maxsize=1)
+def figure_module():
+    spec = importlib.util.spec_from_file_location('pdf_figures', Path(__file__).parent / 'figures.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def extract(content, name, source, args, reader):
     if content is None:
         raise ValueError("PDF 超过单文件大小限制")
@@ -266,10 +282,7 @@ def extract(content, name, source, args, reader):
             images.append({"file_name": file_name, "page": page_index + 1, "width": pix.width, "height": pix.height,
                            "content_hash": hashlib.sha256(target.read_bytes()).hexdigest(), "figure_label": f"附图第 {order} 页"})
         if getattr(args,'figures',False):
-            import importlib.util
-            figure_spec = importlib.util.spec_from_file_location('pdf_figures', Path(__file__).parent / 'figures.py')
-            figures = importlib.util.module_from_spec(figure_spec)
-            figure_spec.loader.exec_module(figures)
+            figures = figure_module()
             images = figures.extract_figures(doc, pages, directory, number, args, reader, headers,
                                              drawing_only=getattr(args, 'drawing_only', False))
             if not images:

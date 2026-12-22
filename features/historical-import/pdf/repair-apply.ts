@@ -1,8 +1,9 @@
+import { createRepairPool } from '../../../lib/repair-db.ts'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
-import pg from 'pg'
-import { isOssConfigured, putPatentImage, getPatentImage, patentImageExists } from '../../../lib/oss-client.ts'
+import { isOssConfigured, putPatentImage, readUploadedDrawing, inspectDrawingObject, deleteCorruptDrawing } from '../../../lib/repair-oss-client.ts'
+import { pendingDrawing, replaceCorruptDrawing } from '../../patent-image-repair/corrupt-drawing.ts'
 import { parsePublicationNumber, readVerifiedImage, validateManifest, type PdfManifest } from './historical-pdf.ts'
 import { finalizeRepairs } from './repair-finalize.ts'
 import { validateDrawingCount } from './repair-count.ts'
@@ -21,23 +22,40 @@ if (!Number.isInteger(limit) || limit < 1) throw new Error('--limit 必须是正
 if (chosen) parsePublicationNumber(chosen)
 if (args.includes('--cleanup-only') && (!commit || !chosen)) throw new Error('--cleanup-only 需要同时提供 --apply 和 --publication')
 if (commit && !isOssConfigured()) throw new Error('对象存储未配置')
-const pool = new pg.Pool(process.env.DATABASE_URL ? { connectionString: process.env.DATABASE_URL } : {
-  host: process.env.CNIPA_PG_HOST, port: Number(process.env.CNIPA_PG_PORT || 5432),
-  database: process.env.CNIPA_PG_DB, user: process.env.CNIPA_PG_USER,
-  password: process.env.CNIPA_PG_PASSWORD, connectionTimeoutMillis: 10000,
-})
+const pool = createRepairPool()
 
 async function main() {
   let checkedOldKeys:Set<string>|undefined
+  const damaged=new Set<string>()
+  let inlineReady:Ready|undefined
   if(args.includes('--checked-old-keys-stdin')) {
     if(!commit || !chosen) throw new Error('复用存在性检查结果需要指定单件专利并执行更新')
     let input=''
     for await(const chunk of process.stdin) input+=String(chunk)
-    const keys:unknown=JSON.parse(input)
+    const payload=JSON.parse(input)
+    // Older running tasks still send the key array alone.
+    const keys:unknown=Array.isArray(payload)?payload:payload?.keys
     if(!Array.isArray(keys) || keys.some(key=>typeof key!=='string')) throw new Error('旧图片存在性检查结果无效')
     checkedOldKeys=new Set(keys as string[])
+    if(payload.damaged!==undefined) {
+      if(!Array.isArray(payload.damaged)) throw new Error('损坏附图列表无效')
+      for(const key of payload.damaged) {
+        if(!checkedOldKeys.has(key)) throw new Error('损坏附图不属于当前专利')
+        damaged.add(key)
+      }
+    }
+    if(!Array.isArray(payload)) {
+      const ready:Ready=payload.ready
+      if(!args.includes('--defer-finalize') || ready?.publication_number!==chosen || ready.status!=='ready' ||
+        ready.repair_revision!==4 || !ready.batch || !ready.pdf || !ready.manifest || !ready.pdf_hash ||
+        !Array.isArray(ready.candidate_image_names) || ready.candidate_image_names.some(name=>typeof name!=='string')) {
+        throw new Error('当前专利的提取记录无效，未更新附图')
+      }
+      inlineReady=ready
+    }
   }
-  const records = args.includes('--finalize-only') || args.includes('--cleanup-only') ? [] : (await readFile(report, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line) as Ready)
+  const records = args.includes('--finalize-only') || args.includes('--cleanup-only') ? [] :
+    inlineReady ? [inlineReady] : (await readFile(report, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line) as Ready)
   const seen = new Set<string>()
   let processed = 0
   let failed = false
@@ -52,7 +70,8 @@ async function main() {
     created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(patent_id,pdf_hash) USING INDEX TABLESPACE pg_default)`)
   const backupExists = Boolean((await pool.query<{name: string | null}>("SELECT to_regclass('cnipa.pdf_image_repair_backup')::text AS name")).rows[0].name)
   const completed = new Set<string>()
-  if (backupExists && records.length) {
+  // Continuous runs already loaded completion markers. The transaction still rechecks under lock.
+  if (!inlineReady && backupExists && records.length) {
     const existing = await pool.query<{publication_number:string;batch_id:string}>(`SELECT DISTINCT b.publication_number,p.batch_id FROM cnipa.pdf_image_repair_backup b JOIN cnipa.patent p ON p.id=b.patent_id WHERE cardinality(b.new_image_ids)>0`)
     for (const row of existing.rows) completed.add(JSON.stringify([row.publication_number,row.batch_id]))
   }
@@ -70,12 +89,13 @@ async function main() {
       const manifest = JSON.parse(await readFile(item.manifest, 'utf8')) as PdfManifest
       validateManifest(manifest, 'repair')
       if (manifest.version !== 'pdf-figures-v2' || manifest.images.some(image => image.image_role !== 'drawing')) throw new Error('提取结果不是当前版本的说明书附图')
+      if(inlineReady && checkedOldKeys) validateDrawingCount(checkedOldKeys.size,manifest.images.length)
       const pdf = await readFile(item.pdf).catch((error:NodeJS.ErrnoException) => { if(error.code==='ENOENT') return null; throw error })
       if (manifest.patent_number !== item.publication_number || manifest.pdf_hash !== item.pdf_hash || (pdf && createHash('sha256').update(pdf).digest('hex') !== item.pdf_hash)) throw new Error('PDF、公开号或哈希不一致')
       const images = await Promise.all(manifest.images.map(image => readVerifiedImage(path.dirname(item.manifest), image)))
       // Encoding can take longer than the database's idle transaction timeout.
       // Keep failures per image: an image matched to the abstract needs no JPEG.
-      const encoded=commit ? await prepareDrawingJpegs(images) : []
+      const encoded=commit ? await prepareDrawingJpegs(images, image=>encodeRepairJpeg(image,!!inlineReady)) : []
       connection.assert()
       await client.query('BEGIN')
       // Object storage verification and durable backup remain inside this
@@ -101,12 +121,16 @@ async function main() {
       }
       if(commit && !checkedOldKeys) for(let i=0;i<old.rows.length;i+=8) {
         const group=old.rows.slice(i,i+8)
-        const exists=await Promise.all(group.map(image=>patentImageExists(image.oss_key)))
-        if(exists.some(value=>!value)) throw Object.assign(new Error('旧附图在对象存储中不存在，已跳过'),{code:'STORAGE_MISSING'})
+        for(const {oss_key:key} of group) {
+          const state=await inspectDrawingObject(key)
+          if(state==='missing' && !await pendingDrawing(key)) throw Object.assign(new Error('旧附图在对象存储中不存在，已跳过'),{code:'STORAGE_MISSING'})
+          if(state!=='present') damaged.add(key)
+        }
       }
       if (!pdf) throw new Error('原 PDF 已清理，重新提取前请先重新下载')
       if (!commit) { await client.query('ROLLBACK'); console.log(JSON.stringify({number:item.publication_number,status:'ready',old:old.rowCount,pages:images.length})); continue }
       const orderedOld=[...old.rows].sort((a,b)=>a.file_name.localeCompare(b.file_name,'en',{numeric:true,sensitivity:'base'}))
+      if(!/^[A-Za-z0-9_-]+$/.test(item.batch) || orderedOld.some(row=>/[\\/\0]/.test(row.file_name))) throw new Error('附图原路径无效，未执行替换')
       const prefix=`patents/${item.batch}/${pub.number}/`
       if(orderedOld.some(row=>!row.oss_key.startsWith(prefix) || row.oss_key!==prefix+row.file_name || !row.asset_id || !/\.jpe?g$/i.test(row.file_name)) || new Set(orderedOld.map(row=>row.oss_key.toLowerCase())).size!==orderedOld.length) throw new Error('旧附图路径、格式或关联不符合直接覆盖条件')
       const plans: {image:PdfManifest['images'][number];jpeg:Awaited<ReturnType<typeof encodeRepairJpeg>>;key:string;old:typeof old.rows[number]}[] = []
@@ -125,8 +149,20 @@ async function main() {
       for (const [index, plan] of plans.entries()) {
         const {image,key}=plan
         const jpeg=plan.jpeg
-        connection.assert();overwriteStarted=true;await putPatentImage(key, jpeg.content, 'image/jpeg')
-        if(createHash('sha256').update((await getPatentImage(key)).content).digest('hex')!==jpeg.hash) throw new Error(`新附图 ${path.posix.basename(key)} 校验失败`)
+        const uploadAndVerify=async()=>{
+          connection.assert()
+          overwriteStarted=true
+          await putPatentImage(key,jpeg.content,'image/jpeg')
+          if(createHash('sha256').update(await readUploadedDrawing(key)).digest('hex')!==jpeg.hash) throw new Error(`新附图 ${path.posix.basename(key)} 校验失败`)
+        }
+        // A previous upload may have succeeded just before verification was interrupted.
+        if(damaged.has(key) || await pendingDrawing(key)) {
+          await replaceCorruptDrawing({key,asset:plan.old.asset_id,pdfHash:item.pdf_hash,imageHash:jpeg.hash},{
+            inspect:inspectDrawingObject,
+            remove:async target=>{connection.assert();overwriteStarted=true;await deleteCorruptDrawing(target)},
+            uploadAndVerify,
+          })
+        } else await uploadAndVerify()
         connection.assert()
         const asset = await client.query<{id:string}>(`INSERT INTO cnipa.image_asset(oss_key,content_hash,content_type,size,width,height) VALUES($1,$2,'image/jpeg',$3,$4,$5) ON CONFLICT(oss_key) DO UPDATE SET content_hash=EXCLUDED.content_hash,content_type=EXCLUDED.content_type,size=EXCLUDED.size,width=EXCLUDED.width,height=EXCLUDED.height WHERE cnipa.image_asset.id=$6::uuid RETURNING id`, [key,jpeg.hash,jpeg.content.length,image.width,image.height,plan.old.asset_id])
         if (!asset.rowCount) throw new Error(`目标图片 ${path.posix.basename(key)} 的资产记录冲突，已停止更新`)

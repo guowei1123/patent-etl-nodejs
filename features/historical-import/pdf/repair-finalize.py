@@ -16,6 +16,7 @@ WORKBOOK = Path(os.environ.get('REPAIR_WORKBOOK') or ROOT / 'outputs/repeated-im
 PDF_DIR = Path(os.environ.get('REPAIR_PDF_DIR') or ROOT / 'data/patent-image-repair/pdf').resolve()
 SHEET = 'xl/worksheets/sheet1.xml'
 MARK = '说明书附图已更新'
+SMS_MARK = '重名正文图已清理'
 NO_PDF = 'Google Patents 未提供 PDF 链接'
 UNVERIFIED_PDF = '未找到可验证的 PDF 链接'
 
@@ -47,7 +48,8 @@ def iter_candidate_rows(source):
                 yield {'publication_number': number, 'batch': batch,
                        'image_names': [name.strip() for name in re.split(r'[,，、]', values.get('D', '')) if name.strip()],
                        'repair_status': values.get('E', '').strip(),
-                       'storage_note': values.get('G', '').strip()}
+                       'storage_note': values.get('G', '').strip(),
+                       'sms_cleanup_status': values.get('H', '').strip()}
         row.clear()
     if not header:
         raise ValueError('候选表为空')
@@ -63,9 +65,9 @@ def ensure_supported_cell(row, column, value, index):
         raise ValueError(f'第 {index} 行 {column} 列格式不受支持，未修改文件')
 
 
-def rewrite_sheet(source, target, expected, notes=None, storage_notes=None):
+def rewrite_sheet(source, target, expected, notes=None, storage_notes=None, sms_marks=None):
     found = set()
-    wanted = expected | (set(notes) if notes is not None else set()) | (set(storage_notes) if storage_notes is not None else set())
+    wanted = (sms_marks or set()) | expected | (set(notes) if notes is not None else set()) | (set(storage_notes) if storage_notes is not None else set())
     wanted_numbers = {number for number, _ in wanted}
     count = 0
     header = False
@@ -85,9 +87,11 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None):
             prefix, row = buffer[cursor:start], buffer[start:end + 6]
             cursor = end + 6
             if not prefix_done:
-                if not re.search(rb'<dimension ref="A1:[DEFG]\d+"', prefix):
+                if not re.search(rb'<dimension ref="A1:[DEFGH]\d+"', prefix):
                     raise ValueError('工作表结构已变化，无法安全添加状态列')
-                if storage_notes is not None:
+                if sms_marks:
+                    prefix = re.sub(rb'<dimension ref="A1:[DEFG](\d+)"', rb'<dimension ref="A1:H\1"', prefix, count=1)
+                elif storage_notes is not None:
                     prefix = re.sub(rb'<dimension ref="A1:[DEF](\d+)"', rb'<dimension ref="A1:G\1"', prefix, count=1)
                 elif notes is not None:
                     prefix = re.sub(rb'<dimension ref="A1:[DE](\d+)"', rb'<dimension ref="A1:F\1"', prefix, count=1)
@@ -99,6 +103,8 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None):
                     prefix = prefix.replace(b'</cols>', b'<col min="6" max="6" width="36" customWidth="1"/></cols>', 1)
                 if storage_notes is not None and b'<col min="7" ' not in prefix:
                     prefix = prefix.replace(b'</cols>', b'<col min="7" max="7" width="36" customWidth="1"/></cols>', 1)
+                if sms_marks and b'<col min="8" ' not in prefix:
+                    prefix = prefix.replace(b'</cols>', b'<col min="8" max="8" width="24" customWidth="1"/></cols>', 1)
                 prefix_done = True
             target.write(prefix)
             row_num = re.match(rb'<row\s+r="(\d+)"', row)
@@ -128,6 +134,13 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None):
                         raise ValueError('G 列已有其他内容，未修改文件')
                     if existing_storage is None:
                         row = insert_cell(row, 'G', '<c r="G1" s="1" t="inlineStr"><is><t>附图存储备注</t></is></c>'.encode())
+                if sms_marks:
+                    existing_sms = cell_text(row, 'H')
+                    ensure_supported_cell(row, 'H', existing_sms, index)
+                    if existing_sms not in (None, '正文清理状态'):
+                        raise ValueError('H 列已有其他内容，未修改文件')
+                    if existing_sms is None:
+                        row = insert_cell(row, 'H', '<c r="H1" s="1" t="inlineStr"><is><t>正文清理状态</t></is></c>'.encode())
                 header = True
             else:
                 number = cell_text(row, 'A')
@@ -139,7 +152,17 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None):
                     continue
                 batch = cell_text(row, 'B')
                 existing = cell_text(row, 'E')
+                if sms_marks and (number, batch) in sms_marks:
+                    existing_sms = cell_text(row, 'H')
+                    ensure_supported_cell(row, 'H', existing_sms, index)
+                    if existing_sms not in (None, SMS_MARK):
+                        raise ValueError(f'第 {index} 行正文清理状态已有其他内容，未修改文件')
+                    if existing_sms is None:
+                        row = insert_cell(row, 'H', f'<c r="H{index}" t="inlineStr"><is><t>{SMS_MARK}</t></is></c>'.encode())
+                    found.add((number, batch))
                 if (number, batch) in expected:
+                    if cell_text(row, 'G') == '对象存储中附图不存在':
+                        row = re.sub(rb'<c\s+r="G\d+"[^>]*>.*?</c>', b'', row, count=1, flags=re.S)
                     ensure_supported_cell(row, 'E', existing, index)
                     if existing not in (None, MARK):
                         raise ValueError(f'第 {index} 行状态列已有其他内容，未修改文件')
@@ -156,7 +179,7 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None):
                     if notes[(number, batch)] in (NO_PDF, UNVERIFIED_PDF):
                         row = insert_cell(row, 'F', f'<c r="F{index}" t="inlineStr"><is><t>{notes[(number, batch)]}</t></is></c>'.encode())
                     found.add((number, batch))
-                if storage_notes is not None and (number, batch) in storage_notes:
+                if storage_notes is not None and (number, batch) in storage_notes and (number, batch) not in expected:
                     existing_storage = cell_text(row, 'G')
                     ensure_supported_cell(row, 'G', existing_storage, index)
                     if existing_storage not in (None, '对象存储中附图不存在'):
@@ -173,7 +196,9 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None):
             raise ValueError('工作表包含过长的行，未修改文件')
     if not header or found != wanted:
         raise ValueError(f'工作表未找到全部记录，缺失 {len(wanted - found)} 项')
-    if storage_notes is not None:
+    if sms_marks:
+        buffer = re.sub(rb'<autoFilter ref="A1:[DEFG](\d+)"', rb'<autoFilter ref="A1:H\1"', buffer)
+    elif storage_notes is not None:
         buffer = re.sub(rb'<autoFilter ref="A1:[DEF](\d+)"', rb'<autoFilter ref="A1:G\1"', buffer)
     elif notes is not None:
         buffer = re.sub(rb'<autoFilter ref="A1:[DE](\d+)"', rb'<autoFilter ref="A1:F\1"', buffer)
@@ -192,7 +217,7 @@ def insert_cell(row, column, cell):
     return row[:position] + cell + row[position:]
 
 
-def update_workbook(expected, notes=None, storage_notes=None):
+def update_workbook(expected, notes=None, storage_notes=None, sms_marks=None):
     if not WORKBOOK.is_file():
         raise ValueError('候选 Excel 不存在，请恢复文件后重试；未删除 PDF')
     if WORKBOOK.with_name('~$' + WORKBOOK.name).exists():
@@ -205,7 +230,7 @@ def update_workbook(expected, notes=None, storage_notes=None):
         for info in src.infolist():
             with src.open(info) as reader, dst.open(info, 'w', force_zip64=True) as writer:
                 if info.filename == SHEET:
-                    rows, found = rewrite_sheet(reader, writer, expected, notes, storage_notes)
+                    rows, found = rewrite_sheet(reader, writer, expected, notes, storage_notes, sms_marks)
                 else:
                     shutil.copyfileobj(reader, writer, 1024 * 1024)
     with zipfile.ZipFile(staged) as check:
@@ -221,11 +246,11 @@ def update_workbook(expected, notes=None, storage_notes=None):
     return rows, found
 
 
-def finalize(items, notes=None, storage_notes=None):
+def finalize(items, notes=None, storage_notes=None, sms_marks=None):
     expected = {(x['number'], x['batch']) for x in items}
-    if not expected and not notes and not storage_notes:
+    if not expected and not notes and not storage_notes and not sms_marks:
         return {'marked': 0, 'deleted': 0}
-    rows, found = update_workbook(expected, notes, storage_notes)
+    rows, found = update_workbook(expected, notes, storage_notes, sms_marks)
     deleted = []
     retained = []
     for item in items:
@@ -302,7 +327,8 @@ if __name__ == '__main__':
             if isinstance(data, dict):
                 notes = {(item['number'], item['batch']): item.get('note') for item in data.get('notes', [])}
                 storage = {(item['number'], item['batch']) for item in data.get('storage_notes', [])}
-                print(json.dumps(finalize(data.get('items', []), notes or None, storage or None), ensure_ascii=False), flush=True)
+                sms = {(item['number'], item['batch']) for item in data.get('sms_marks', [])}
+                print(json.dumps(finalize(data.get('items', []), notes or None, storage or None, sms or None), ensure_ascii=False), flush=True)
             else:
                 print(json.dumps(finalize(data), ensure_ascii=False), flush=True)
     except Exception as error:

@@ -76,13 +76,19 @@ export function getEmbeddingConcurrency(
 
 export function isEmbeddingConfigured(): boolean {
   return Boolean(
-    process.env.OPENAI_API_KEY && process.env.OPENAI_EMBEDDING_MODEL,
+    (process.env.OPENAI_EMBEDDING_API_KEY || process.env.OPENAI_API_KEY) &&
+      process.env.OPENAI_EMBEDDING_MODEL,
   )
 }
 
 function getEmbeddingRequestOptions(options: EmbeddingClientOptions) {
-  if (!process.env.OPENAI_API_KEY) {
-    throw new Error('缺少 OPENAI_API_KEY 配置，无法生成向量')
+  const apiKey =
+    process.env.OPENAI_EMBEDDING_API_KEY?.trim() ||
+    process.env.OPENAI_API_KEY?.trim()
+  if (!apiKey) {
+    throw new Error(
+      '缺少 embedding API Key 配置（OPENAI_EMBEDDING_API_KEY 或 OPENAI_API_KEY），无法生成向量',
+    )
   }
 
   const model = getEmbeddingModel(options.model)

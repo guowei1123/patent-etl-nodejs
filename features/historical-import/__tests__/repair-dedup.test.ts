@@ -5,7 +5,7 @@ import sharp from 'sharp'
 import type pg from 'pg'
 
 const mocks=vi.hoisted(()=>({get:vi.fn()}))
-vi.mock('../../../lib/oss-client.ts',()=>({getPatentImage:mocks.get}))
+vi.mock('../../../lib/repair-oss-client.ts',()=>({getPatentImage:mocks.get}))
 import { loadRepairAbstracts, matchRepairAbstracts, type AbstractAsset } from '../pdf/repair-dedup'
 
 const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex')

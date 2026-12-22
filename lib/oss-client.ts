@@ -1,5 +1,7 @@
 import OSS from 'ali-oss'
 import * as path from 'path'
+import { Agent as HttpAgent } from 'node:http'
+import { Agent as HttpsAgent } from 'node:https'
 
 function isMinioStorage(): boolean {
   return process.env.OBJECT_STORAGE_TYPE === 'minio'
@@ -57,6 +59,31 @@ function getBucketName(): string {
     : process.env.CNIPA_OSS_BUCKET_NAME || ''
 }
 
+// Keep the region cache for repeated signed HEADs. The SDK's statObject retry
+// wrapper drops the x-minio-error-desc header on HTTP 500.
+const signingClients=new Map<string,ReturnType<typeof createMinioClient>>()
+export async function repairMinioRequest(key:string,method:'HEAD'|'DELETE'|'GET') {
+  if(!isMinioStorage() || !isOssConfigured()) throw new Error('MinIO 未配置')
+  const endpoint=minioEndpointForKey(key)
+  if(!signingClients.has(endpoint)) signingClients.set(endpoint,createMinioClient(key))
+  const client=await signingClients.get(endpoint)!
+  const url=await withTimeout(client.presignedUrl(method,getBucketName(),key,90),15000,'对象存储签名超时')
+  const signal=AbortSignal.timeout(method==='HEAD'?15000:60000)
+  try {
+    return await fetch(url,{method,signal,redirect:'error',cache:'no-store'})
+  } catch(error) {
+    if(signal.aborted) throw new Error(({HEAD:'对象存储检查超时',DELETE:'对象存储删除超时',GET:'对象存储回读超时'})[method])
+    const code=(error as {cause?:{code?:string}}).cause?.code
+    throw new Error('对象存储连接失败'+(code?' '+code:''))
+  }
+}
+
+export type ImageStorageOptions = { originalPath?: boolean }
+
+export function storageObjectKey(ossKey: string, options?: ImageStorageOptions): string {
+  return !options?.originalPath && process.env.PATENT_D_IMPORT_ROOT ? `d-import/${ossKey}` : ossKey
+}
+
 function getImageUploadTimeoutMs(): number {
   const value = parseInt(process.env.IMAGE_UPLOAD_TIMEOUT_MS || '60000', 10)
   return Number.isFinite(value) && value > 0 ? value : 60000
@@ -95,6 +122,7 @@ export async function putPatentImage(
   ossKey: string,
   content: Buffer,
   contentType: string,
+  options?: ImageStorageOptions,
 ): Promise<void> {
   if (!isOssConfigured()) {
     throw new Error('OSS 配置未设置，无法存储专利附图')
@@ -104,7 +132,7 @@ export async function putPatentImage(
   if (isMinioStorage()) {
     const client = await createMinioClient(ossKey)
     await withTimeout(
-      client.putObject(getBucketName(), ossKey, content, content.length, {
+      client.putObject(getBucketName(), storageObjectKey(ossKey, options), content, content.length, {
         'Content-Type': contentType,
         'Cache-Control': 'private, max-age=86400',
       }),
@@ -116,7 +144,7 @@ export async function putPatentImage(
 
   const client = createOssClient()
   await withTimeout(
-    client.put(ossKey, content, {
+    client.put(storageObjectKey(ossKey, options), content, {
       timeout: timeoutMs,
       headers: {
         'Content-Type': contentType,
@@ -128,50 +156,54 @@ export async function putPatentImage(
   )
 }
 
-export async function removePatentImage(ossKey: string): Promise<void> {
+export async function removePatentImage(ossKey: string, options?: ImageStorageOptions): Promise<void> {
   if (!isOssConfigured()) throw new Error('对象存储未配置')
   if (isMinioStorage()) {
     const client = await createMinioClient(ossKey)
-    await client.removeObject(getBucketName(), ossKey)
+    await client.removeObject(getBucketName(), storageObjectKey(ossKey, options))
   } else {
     const client = createOssClient() as unknown as { delete(key: string): Promise<unknown> }
-    await client.delete(ossKey)
+    await client.delete(storageObjectKey(ossKey, options))
   }
 }
 
-export async function patentImageExists(ossKey: string): Promise<boolean> {
+export async function patentImageExists(ossKey: string, options?: ImageStorageOptions): Promise<boolean> {
   if (!isOssConfigured()) {
     throw new Error('OSS 配置未设置，无法检查专利附图')
   }
 
   if (isMinioStorage()) {
     const client = await createMinioClient(ossKey)
-    const controller = new AbortController()
-    client.setRequestOptions({ signal: controller.signal })
+    // The SDK filters signal out of setRequestOptions. Isolate this check so
+    // cancellation destroys only its own sockets.
+    const Agent = /^https:\/\//i.test(minioEndpointForKey(ossKey)) ? HttpsAgent : HttpAgent
+    const agent = new Agent()
+    client.setRequestOptions({agent})
     let timeout: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
-        client.statObject(getBucketName(), ossKey),
+        client.statObject(getBucketName(), storageObjectKey(ossKey, options)),
         new Promise<never>((_, reject) => {
           timeout = setTimeout(() => {
-            controller.abort()
             reject(new Error('对象存储检查超时，请检查存储服务'))
           }, 15000)
         }),
       ])
       return true
     } catch (error) {
-      if (controller.signal.aborted) throw new Error('对象存储检查超时，请检查存储服务')
       if (error instanceof Error && 'code' in error && (error as { code?: string }).code === 'NotFound') {
         return false
       }
       throw error
-    } finally { if (timeout) clearTimeout(timeout) }
+    } finally {
+      if (timeout) clearTimeout(timeout)
+      agent.destroy()
+    }
   }
 
   const client = createOssClient()
   try {
-    await client.head(ossKey, { timeout: getImageUploadTimeoutMs() })
+    await client.head(storageObjectKey(ossKey, options), { timeout: getImageUploadTimeoutMs() })
     return true
   } catch (error) {
     if (
@@ -194,7 +226,7 @@ function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
   })
 }
 
-export async function getPatentImage(ossKey: string): Promise<{
+export async function getPatentImage(ossKey: string, options?: ImageStorageOptions): Promise<{
   content: Buffer
   contentType: string
 }> {
@@ -205,8 +237,8 @@ export async function getPatentImage(ossKey: string): Promise<{
   if (isMinioStorage()) {
     const client = await createMinioClient(ossKey)
     const [stat, stream] = await Promise.all([
-      client.statObject(getBucketName(), ossKey),
-      client.getObject(getBucketName(), ossKey),
+      client.statObject(getBucketName(), storageObjectKey(ossKey, options)),
+      client.getObject(getBucketName(), storageObjectKey(ossKey, options)),
     ])
     return {
       content: await streamToBuffer(stream),
@@ -215,7 +247,7 @@ export async function getPatentImage(ossKey: string): Promise<{
   }
 
   const client = createOssClient()
-  const result = await client.get(ossKey)
+  const result = await client.get(storageObjectKey(ossKey, options))
   const rawContentType = result.res?.headers?.['content-type']
   const contentType = Array.isArray(rawContentType)
     ? rawContentType[0]

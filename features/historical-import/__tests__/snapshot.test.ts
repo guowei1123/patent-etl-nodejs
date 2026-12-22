@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdir, writeFile, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import type pg from 'pg'
 import { snapshotRequested } from '../database-snapshot'
@@ -75,6 +77,37 @@ describe('分批关联数据库', () => {
     expect(query.mock.calls[0][0]).toContain('p.doc_number=ANY')
     expect(query.mock.calls[0][0]).not.toContain('pub_date::date')
   })
+  it('等待分批查询时仍能读完文件末尾的公开号', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'history-snapshot-'))
+    const numbers = Array.from({ length: 1501 }, (_, index) => `CN${100000000 + index}B`)
+    const filenames = ['requested.jsonl', 'database-records.jsonl', 'database-errors.jsonl']
+    try {
+      await writeFile(
+        path.join(directory, 'requested.jsonl'),
+        numbers.map((number) => JSON.stringify(number)).join('\n') + '\n',
+      )
+      const query = vi.fn(async () => {
+        await delay(1)
+        return { rows: [] }
+      })
+      const report = vi.fn<(checked: number) => Promise<void>>()
+      await snapshotRequested(
+        { query } as unknown as pg.Pool,
+        directory,
+        configSchema.parse({ stage: 'text', claimsPath: 'claims.parquet', columns: {} }),
+        undefined,
+        report,
+      )
+      expect(query).toHaveBeenCalledTimes(7)
+      expect(report).toHaveBeenLastCalledWith(1501)
+      const result = await readFile(path.join(directory, 'database-records.jsonl'), 'utf8')
+      expect(result.trimEnd().split('\n').map((line) => JSON.parse(line).publication)).toEqual(numbers)
+    } finally {
+      await Promise.all(filenames.map((name) => rm(path.join(directory, name), { force: true })))
+      await rmdir(directory)
+    }
+  })
+
   it('重复公开号不当成新文献创建，保留异常报告', async () => {
     const directory = path.resolve(
       'data/historical-import/validation/snapshot-conflict',

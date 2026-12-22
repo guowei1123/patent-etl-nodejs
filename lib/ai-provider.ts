@@ -28,6 +28,27 @@ export function getChatModel(model = process.env.OPENAI_CHAT_MODEL) {
   return createOpenAICompatibleProvider().chat(modelName)
 }
 
+/**
+ * embedding 专用 provider。
+ * 优先使用 OPENAI_EMBEDDING_API_KEY / OPENAI_EMBEDDING_BASE_URL，
+ * 未配置时回退到对话用的 OPENAI_API_KEY / OPENAI_BASE_URL。
+ */
+export function createEmbeddingProvider() {
+  const apiKey = normalizeRequiredEnv(
+    process.env.OPENAI_EMBEDDING_API_KEY?.trim() ||
+      process.env.OPENAI_API_KEY?.trim(),
+    '缺少 embedding API Key 配置（OPENAI_EMBEDDING_API_KEY 或 OPENAI_API_KEY），无法生成向量',
+  )
+  const baseURL =
+    process.env.OPENAI_EMBEDDING_BASE_URL?.trim() ||
+    process.env.OPENAI_BASE_URL?.trim()
+
+  return createOpenAI({
+    apiKey,
+    baseURL: baseURL || undefined,
+  })
+}
+
 export function getEmbeddingModelProvider(model: string) {
-  return createOpenAICompatibleProvider().embedding(model)
+  return createEmbeddingProvider().embedding(model)
 }

@@ -187,9 +187,31 @@ describe('embedding configuration', () => {
 
   it('requires an API key before embedding', async () => {
     vi.stubEnv('OPENAI_API_KEY', '')
+    vi.stubEnv('OPENAI_EMBEDDING_API_KEY', '')
 
     await expect(getEmbedding('query')).rejects.toThrow(
-      '缺少 OPENAI_API_KEY 配置',
+      '缺少 embedding API Key 配置',
     )
+  })
+
+  it('prefers the dedicated embedding key and base URL', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'chat-key')
+    vi.stubEnv('OPENAI_BASE_URL', 'https://chat.example.test/v1')
+    vi.stubEnv('OPENAI_EMBEDDING_API_KEY', 'embedding-key')
+    vi.stubEnv('OPENAI_EMBEDDING_BASE_URL', 'https://embedding.example.test/v1')
+    vi.mocked(embed).mockResolvedValue({
+      embedding: [0.1],
+    } as Awaited<ReturnType<typeof embed>>)
+
+    await getEmbedding('锂电池隔膜', {
+      model: 'text-embedding-v3',
+      timeout: 0,
+      maxRetries: 0,
+    })
+
+    expect(createOpenAI).toHaveBeenCalledWith({
+      apiKey: 'embedding-key',
+      baseURL: 'https://embedding.example.test/v1',
+    })
   })
 })

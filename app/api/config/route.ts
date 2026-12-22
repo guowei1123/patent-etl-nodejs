@@ -3,6 +3,7 @@ import { isDbConfigured } from '@/lib/db'
 import { isFtpConfigured } from '@/lib/ftp-client'
 import { isOssConfigured } from '@/lib/oss-client'
 import { isRedisClassificationsConfigured } from '@/lib/redis-classifications'
+import { getClassificationVectorSearchAvailability } from '@/lib/redis-classification-vectors'
 import { isEmbeddingConfigured } from '@/lib/embedding'
 
 function parseDataPaths(): {
@@ -39,6 +40,19 @@ function parseRedisUrl(): { host: string; port: string; db: string } {
 
 export async function GET() {
   const redis = parseRedisUrl()
+  let semanticSearch: Awaited<
+    ReturnType<typeof getClassificationVectorSearchAvailability>
+  > = { available: false, reason: '语义搜索状态获取失败' }
+
+  try {
+    semanticSearch = await getClassificationVectorSearchAvailability('ipc')
+  } catch (error) {
+    semanticSearch = {
+      available: false,
+      reason: `语义搜索状态获取失败：${error instanceof Error ? error.message : '未知错误'}`,
+    }
+  }
+
   return NextResponse.json({
     ftp: {
       configured: isFtpConfigured(),
@@ -69,6 +83,16 @@ export async function GET() {
     embedding: {
       configured: isEmbeddingConfigured(),
       model: process.env.OPENAI_EMBEDDING_MODEL || '',
+    },
+    semantic_search: {
+      available: semanticSearch.available,
+      reason: semanticSearch.reason || '',
+      warning: semanticSearch.warning || '',
+      model: semanticSearch.model || '',
+      dimensions: semanticSearch.dimensions ?? null,
+      vector_count: semanticSearch.vectorCount ?? 0,
+      ready_count: semanticSearch.readyCount ?? 0,
+      cache_enabled: semanticSearch.cacheEnabled ?? false,
     },
   })
 }

@@ -90,7 +90,11 @@ try {
     $pgPort = 5432
     if ($pgPortText -match '^\d+$') { $pgPort = [int]$pgPortText }
     $pgService = ''
-    $localPostgres = ($pgHost -eq '127.0.0.1' -or $pgHost -eq 'localhost') -and -not (Get-ConfigValue $config 'DATABASE_URL')
+    $dImportRoot = Get-ConfigValue $config 'PATENT_D_IMPORT_ROOT'
+    if ($dImportRoot) {
+        & (Join-Path $target 'scripts/d-import-workbench.ps1') -Action Database
+    }
+    $localPostgres = !$dImportRoot -and ($pgHost -eq '127.0.0.1' -or $pgHost -eq 'localhost') -and -not (Get-ConfigValue $config 'DATABASE_URL')
     if ($localPostgres) {
         $services = @(Get-CimInstance Win32_Service -Filter "Name LIKE 'postgresql%'" -ErrorAction SilentlyContinue)
         if (Test-LocalPort $pgPort) {
@@ -106,17 +110,18 @@ try {
     $endpoint = Get-ConfigValue $config 'MINIO_ENDPOINT'
     $minioExe = ''
     if ($storage -eq 'minio' -and $endpoint -match '^http://(localhost|127\.0\.0\.1):9000/?$') {
-        $serviceDirectory = Join-Path $target '.local-services'
-        if (-not (Test-Path -LiteralPath (Join-Path $serviceDirectory 'minio.exe'))) {
-            $serviceDirectory = Join-Path $target 'data\local-services'
-        }
-        $minioExe = Join-Path $serviceDirectory 'minio.exe'
-        $minioData = Join-Path $serviceDirectory 'minio-data'
-        if (-not (Test-Path -LiteralPath $minioExe) -or -not (Test-Path -LiteralPath $minioData)) { throw '找不到本地 MinIO 程序或数据目录，请先完成一键安装。' }
         $listener = Get-NetTCPConnection -LocalPort 9000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($listener) {
-            $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)"
-            if ($owner.ExecutablePath -ne $minioExe) { throw '9000 端口已被其他程序占用，请检查后重试。' }
+        if (-not $listener) {
+            $serviceDirectory = Join-Path $target '.local-services'
+            if (-not (Test-Path -LiteralPath (Join-Path $serviceDirectory 'minio.exe'))) {
+                $serviceDirectory = Join-Path $target 'data\local-services'
+            }
+            $minioExe = Join-Path $serviceDirectory 'minio.exe'
+            $minioData = Join-Path $serviceDirectory 'minio-data'
+            if (-not (Test-Path -LiteralPath $minioExe) -or -not (Test-Path -LiteralPath $minioData)) {
+                $minioExe = ''
+                Write-Warning '本地 MinIO 未运行。可先导入基础信息和正文，处理附图前请启动现有 MinIO 服务。'
+            }
         }
     }
 
@@ -145,8 +150,8 @@ try {
         }
     }
 
-    Write-Host '正在检查数据库和对象存储连接……'
-    $js = 'require("module").createRequire(require.resolve("next/package.json"))("@next/env").loadEnvConfig(process.cwd()); const {Pool}=require("pg"); const c=process.env; (async()=>{const pool=new Pool(c.DATABASE_URL?{connectionString:c.DATABASE_URL,connectionTimeoutMillis:5000}:{host:c.CNIPA_PG_HOST,port:Number(c.CNIPA_PG_PORT||5432),database:c.CNIPA_PG_DB,user:c.CNIPA_PG_USER,password:c.CNIPA_PG_PASSWORD,connectionTimeoutMillis:5000});try{await pool.query("SELECT 1")}finally{await pool.end()} if(c.OBJECT_STORAGE_TYPE==="minio" && c.PROCESS_UPLOAD_IMAGES!=="0"){const u=new URL(c.MINIO_ENDPOINT);const M=require("minio");const m=new M.Client({endPoint:u.hostname,port:Number(u.port||(u.protocol==="https:"?443:80)),useSSL:u.protocol==="https:",accessKey:c.MINIO_ACCESS_KEY,secretKey:c.MINIO_SECRET_KEY});let last;for(let i=0;i<20;i++){try{if(!await m.bucketExists(c.MINIO_BUCKET_NAME))throw Error("存储桶不存在");return}catch(e){last=e;await new Promise(r=>setTimeout(r,1000))}}throw last}})().catch(e=>{console.error("服务检查失败，请检查数据库或对象存储配置："+e.message);process.exit(1)})'
+    Write-Host '正在检查数据库连接……'
+    $js = 'require("module").createRequire(require.resolve("next/package.json"))("@next/env").loadEnvConfig(process.cwd()); const {Pool}=require("pg"); const c=process.env; (async()=>{const pool=new Pool(c.DATABASE_URL?{connectionString:c.DATABASE_URL,connectionTimeoutMillis:5000}:{host:c.CNIPA_PG_HOST,port:Number(c.CNIPA_PG_PORT||5432),database:c.CNIPA_PG_DB,user:c.CNIPA_PG_USER,password:c.CNIPA_PG_PASSWORD,connectionTimeoutMillis:5000});try{await pool.query("SELECT 1")}finally{await pool.end()}})().catch(e=>{console.error("数据库检查失败，请检查连接配置："+e.message);process.exit(1)})'
     $encodedJs = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($js))
     & node -e "eval(Buffer.from('$encodedJs','base64').toString())"
     if ($LASTEXITCODE -ne 0) { throw '服务检查未通过，请修复上方问题后重新启动。' }

@@ -16,6 +16,7 @@ import { snapshotRequested } from './database-snapshot.ts'
 import { parseJsonLines } from './json-lines.ts'
 import { createProgressWriter } from './progress-writer.ts'
 import { publishMetadataBatch } from './metadata-batch.ts'
+import { clearImageCache, extractedImages, imageBatchSize, publishImageBatch } from './image-batches.ts'
 import {
   metadataBatches,
   publishMetadataChunks,
@@ -74,6 +75,13 @@ const pool = new pg.Pool(
 )
 class PreparationSourceError extends Error {}
 
+function errorCode(value: unknown) {
+  const code = typeof value === 'number' || typeof value === 'string' ? String(value) : ''
+  return /^[A-Za-z0-9_-]{1,40}$/.test(code) ? code : ''
+}
+
+let phase = '初始化任务'
+
 async function runPreparation(keys = false) {
   await checkCancellation(directory)
   await new Promise<void>((resolve, reject) => {
@@ -86,16 +94,20 @@ async function runPreparation(keys = false) {
         '--output',
         directory,
         ...(keys ? ['--keys'] : []),
+        ...(job.streamImages ? ['--image-plan'] : []),
         ...(checkpointExcel ? ['--checkpoint-excel'] : []),
       ],
       {
         windowsHide: true,
         env: { ...process.env, PYTHONUTF8: '1' },
-        stdio: [checkpointExcel ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       },
     )
+    if (!checkpointExcel) child.stdin.end()
     let updates = Promise.resolve()
     let sourceError = ''
+    let pythonError = ''
+    let progressError: unknown
     let stopping = false
     const cancellationTimer = checkpointExcel ? undefined : setInterval(() => {
       void cancellationRequested(directory)
@@ -121,11 +133,13 @@ async function runPreparation(keys = false) {
             requestedTotal = item.requestedTotal
           if (item.preparationProgress)
             job.preparationProgress = item.preparationProgress
-          updates = updates.then(() => saveJob(job))
+          updates = updates.then(() => saveJob(job)).catch((error) => {
+            progressError ??= error
+          })
         }
         if (typeof item.sourceError === 'string')
           sourceError = item.sourceError.slice(0, 240)
-        if (item.error) job.message = String(item.error).slice(0, 240)
+        pythonError = [errorCode(item.errorType), errorCode(item.errorCode)].filter(Boolean).join(' / ') || pythonError
       } catch {
         /* OCR library diagnostics are not job messages. */
       }
@@ -135,15 +149,20 @@ async function runPreparation(keys = false) {
       clearInterval(cancellationTimer)
       reject(new Error('无法启动 Python 环境'))
     })
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearInterval(cancellationTimer)
       updates
         .then(() => {
           if (stopping || (checkpointExcel && code === 2)) reject(new JobCancelledError())
+          else if (progressError) reject(progressError)
           else if (code === 0) resolve()
           else if (sourceError) reject(new PreparationSourceError(sourceError))
-          else
-            reject(new Error('来源关联失败，请检查路径、列映射和 Python 依赖'))
+          else {
+            const detail = pythonError || errorCode(signal) || errorCode(code)
+            reject(new PreparationSourceError(
+              detail ? `${phase}失败（${detail}）。` : `${phase}失败，请检查来源文件和 Python 环境。`,
+            ))
+          }
         })
         .catch(reject)
     })
@@ -185,20 +204,26 @@ try {
     }
   }
   if (!prepared) {
+    if (job.mode === 'import' && job.config.stage === 'images') {
+      if (job.processed) throw new Error('附图处理清单已变化，请重新创建任务')
+      job.streamImages = true
+    }
     job.message = checkpointExcel && (await hasMetadataScan(directory))
       ? '正在恢复基础信息检查进度…'
       : '正在检查本阶段来源…'
     await saveJob(job)
     if (['text', 'images'].includes(job.config.stage)) {
+      phase = '提取来源公开号'
       await runPreparation(true)
+      phase = '匹配数据库公开号'
       job.message = '正在按完整公开号分批匹配已有记录，准备待补齐文献…'
-      if (job.config.stage === 'text')
+      if (job.config.stage === 'text' || job.streamImages)
         job.preparationProgress = { phase: 'match', completed: 0, total: requestedTotal }
       await saveJob(job)
       let lastMatchUpdate = 0
       await snapshotRequested(
         pool, directory, job.config, () => checkCancellation(directory),
-        job.config.stage === 'text' ? async (checked) => {
+        job.config.stage === 'text' || job.streamImages ? async (checked) => {
           if (checked !== requestedTotal && Date.now() - lastMatchUpdate < 1500) return
           lastMatchUpdate = Date.now()
           job.preparationProgress = { phase: 'match', completed: checked, total: requestedTotal }
@@ -210,7 +235,9 @@ try {
       job.mode === 'preview' && job.config.stage === 'metadata'
         ? await metadataSourceFingerprint(job.config.excelPath).catch(() => undefined)
         : undefined
+    phase = job.config.stage === 'text' ? '读取并整理正文' : '整理来源数据'
     await runPreparation()
+    phase = '保存校验结果和恢复进度'
     if (['text', 'images'].includes(job.config.stage))
       await appendFile(
         path.join(directory, 'source-errors.jsonl'),
@@ -228,15 +255,16 @@ try {
     if (cachePreview) job.previewExpiresAt = Date.now() + metadataPreviewLifetime
   }
   delete job.preparationProgress
+  phase = job.mode === 'import' ? '写入数据库' : '生成预览'
   if (job.mode === 'import') {
     job.message = `正在入库，已处理 ${job.processed} 件文献…`
     await saveJob(job)
   }
   const resumeFrom = job.processed
-  const records = parseJsonLines(
-    createReadStream(path.join(directory, 'records.jsonl'), 'utf8'),
-  )
   async function* remaining() {
+    const records = parseJsonLines(
+      createReadStream(path.join(directory, 'records.jsonl'), 'utf8'),
+    )
     let position = 0
     for await (const record of records as AsyncIterable<ImportRecord>) {
       await checkCancellation(directory)
@@ -256,7 +284,27 @@ try {
   async function* ordinary(): AsyncGenerator<MetadataOutcome> {
     for await (const record of remaining()) yield { record }
   }
-  const outcomes =
+  async function* streamBatches() {
+    const update = async (message: string) => {
+      job.message = message
+      await saveJob(job)
+    }
+    phase = '分批提取并导入附图'
+    await update(`正在核对 PDF 来源，已处理 ${job.processed} 件…`)
+    const source = extractedImages(pythonPath(), directory, resumeFrom, job.candidateTotal!, update)
+    yield* metadataBatches(source, async (rows) => {
+      const outcomes = await publishImageBatch(
+        pool, rows,
+        (record, client, affected) =>
+          publishRecord(pool, record, job.config, id, putPatentImage, 0, affected, client),
+        deferredBatches,
+        () => checkCancellation(directory),
+        (n) => update(`正在上传附图并入库，本批 ${n}/${rows.length}，已提交处理进度 ${job.processed} 件`),
+      )
+      return outcomes
+    }, imageBatchSize)
+  }
+  const outcomes = job.streamImages ? streamBatches() :
     job.mode === 'import' && job.config.stage === 'metadata'
       ? metadataBatches(remaining(), (rows) =>
           publishMetadataChunks(
@@ -317,8 +365,19 @@ try {
       metadataPending: !!record.metadataPending,
       reasons: record.reasons,
     })
-    await progressWriter.flush()
-    await refreshBatches()
+    if (job.streamImages) {
+      if (job.processed > 30 && bulkResult && record.pdfManifest)
+        await clearImageCache(directory, record.publication).catch(() => {
+          console.warn('本批附图缓存清理失败', record.publication)
+        })
+      if ((job.processed - resumeFrom) % imageBatchSize === 0 || job.processed === job.candidateTotal) {
+        await progressWriter.flush(true)
+        await refreshBatches(true)
+      }
+    } else {
+      await progressWriter.flush()
+      await refreshBatches()
+    }
   }
   await checkCancellation(directory)
   if (!job.summary.total)
@@ -331,7 +390,8 @@ try {
 } catch (error) {
   const cancelled =
     error instanceof JobCancelledError ||
-    (await cancellationRequested(directory))
+    (await cancellationRequested(directory).catch(() => false))
+  const code = errorCode((error as NodeJS.ErrnoException | null)?.code)
   job.status = cancelled ? 'cancelled' : 'failed'
   if (cancelled) {
     if (job.mode === 'preview') job.message = '预览已取消。'
@@ -341,6 +401,9 @@ try {
       job.message = `任务已停止，基础信息已检查 ${job.scannedRows} 行。`
     else job.message = '任务已停止，已入库数据保留。'
   } else if (error instanceof PreparationSourceError) job.message = error.message
+  else if (code === 'ENOSPC' || code === '53100')
+    job.message = `${phase}失败（${code}），请检查任务目录或数据库所在磁盘的可用空间。`
+  else if (code) job.message = `${phase}失败（${code}）。`
   else if (
     error instanceof Error &&
     /^预览数据第 \d+ 行格式错误，请重新生成预览$/.test(error.message)
@@ -355,10 +418,12 @@ try {
         '对象存储未配置',
         '数据库尚未初始化，请先打开专利数据页面',
         '无法启动 Python 环境',
-        '来源关联失败，请检查路径、列映射和 Python 依赖',
+        '附图处理清单已变化，请重新创建任务',
+        'PDF 来源已变化或提取结果异常，请检查来源并新建任务',
+        '附图提取中断，请检查压缩包、可用内存及 OCR 依赖后继续',
       ].includes(error.message)
         ? error.message
-        : '任务失败，请检查路径、字段映射、依赖与服务配置。'
+        : `${phase}失败，请检查来源文件、任务目录和数据库连接。`
 } finally {
   try {
     try {

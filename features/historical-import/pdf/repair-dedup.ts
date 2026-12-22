@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type pg from 'pg'
-import { getPatentImage } from '../../../lib/oss-client.ts'
+import { getPatentImage } from '../../../lib/repair-oss-client.ts'
 import { matchPatentAbstractToDrawing, type PatentImageMatch } from '../../../lib/patent-image-matcher.ts'
 import type { PdfManifest } from './historical-pdf.ts'
 

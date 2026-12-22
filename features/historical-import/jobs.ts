@@ -19,7 +19,9 @@ import { cancellationRequested, stopLegacyWorker } from './cancellation.ts'
 import { cleanupIntermediates } from './intermediate-cleanup.ts'
 import { hasMetadataScan, hasPrepared } from './resume-checkpoint.ts'
 
-export const jobRoot = path.resolve('data/historical-import')
+export const jobRoot = process.env.PATENT_D_IMPORT_ROOT
+  ? path.resolve(process.env.PATENT_D_IMPORT_ROOT, 'historical-import')
+  : path.resolve('data/historical-import')
 export const pythonPath = () =>
   process.env.PDF_PYTHON ||
   path.resolve(
@@ -55,7 +57,7 @@ export async function getJob(id: string): Promise<HistoryJob> {
   )
   const directory = jobDirectory(id)
   if (
-    job.config.stage === 'text' &&
+    job.config?.stage === 'text' &&
     job.status === 'processing' &&
     !job.preparationProgress &&
     job.message.startsWith('正在按完整公开号分批匹配已有记录')

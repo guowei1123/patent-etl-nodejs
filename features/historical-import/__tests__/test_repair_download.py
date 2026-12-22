@@ -25,6 +25,120 @@ def response(html):
 
 
 class RepairDownloadTests(unittest.TestCase):
+    def test_worker_reuses_session_after_429_and_reports_each_request_once(self):
+        limited = response('Too Many Requests')
+        limited.status_code = 429
+        limited.headers['Retry-After'] = '600'
+        page = response('<meta name="citation_pdf_url" content="https://patentimages.storage.googleapis.com/a.pdf">')
+        pdf = response('%PDF-1.4 content')
+        pdf.url = 'https://patentimages.storage.googleapis.com/a.pdf'
+        pdf._content_consumed = True
+        item = {'publication_number': 'CN222254999U', 'batch': 'batch', 'image_names': ['FT_1.JPG']}
+        lines = ''.join(json.dumps(dict(item, request_id=i)) + '\n' for i in [1, 2])
+        stdout = io.StringIO()
+        doc = pymupdf.open()
+        doc.new_page()
+        data = doc.tobytes()
+        doc.close()
+        with patch.object(repair.sys, 'argv', ['repair-download.py', '--worker', '--pdf-only']), \
+             patch.object(repair.sys, 'stdin', io.StringIO(lines)), patch.object(repair.sys, 'stdout', stdout), \
+             patch.object(Path, 'mkdir'), patch.object(Path, 'exists', return_value=False), \
+             patch.object(Path, 'open', mock_open()), patch.object(Path, 'is_file', return_value=True), \
+             patch.object(Path, 'stat', return_value=MagicMock(st_size=len(data))), \
+             patch.object(Path, 'read_bytes', return_value=data), \
+             patch.object(repair.RepairReader, 'read', return_value=item['publication_number']), \
+             patch.object(repair.extractor, 'publication_number_on_page', return_value=item['publication_number']), \
+             patch.object(requests.Session, 'get', autospec=True, side_effect=[limited, page, pdf]) as get:
+            self.assertEqual(repair.main(), 0)
+        replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual([(r['request_id'], r['result']['status']) for r in replies], [(1, 'rate_limited'), (2, 'pdf_ready')])
+        self.assertEqual(replies[0]['result']['retry_after_seconds'], 600)
+        self.assertNotIn('retry_after_seconds', replies[1]['result'])
+        self.assertEqual(get.call_count, 3)
+        self.assertIs(get.call_args_list[0].args[0], get.call_args_list[1].args[0])
+
+    def test_worker_reuses_reader_and_resets_drawing_state_between_items(self):
+        numbers = ['CN222254999U', 'CN222254998U']
+        lines = ''.join(json.dumps(dict(publication_number=n, batch='batch', image_names=[], request_id=i)) + '\n'
+                        for i, n in enumerate(numbers))
+        doc = pymupdf.open()
+        doc.new_page()
+        data = doc.tobytes()
+        doc.close()
+        stdout = io.StringIO()
+        readers = []
+
+        def extract(content, name, source, settings, reader):
+            readers.append(reader)
+            self.assertIsNone(reader.caption_ocr_cache)
+            self.assertEqual(reader.profile, {})
+            reader.caption_ocr_cache = (0, ['label'])
+            reader.profile['ocr_calls'] = 1
+            print('progress')
+            return dict(status='extracted', pdf_hash='test', directory='test', images=[{}])
+
+        with patch.object(repair.sys, 'argv', ['repair-download.py', '--worker', '--local-only']), \
+             patch.object(repair.sys, 'stdin', io.StringIO(lines)), patch.object(repair.sys, 'stdout', stdout), \
+             patch.object(repair.sys, 'stderr', io.StringIO()), patch.object(Path, 'mkdir'), \
+             patch.object(Path, 'exists', return_value=True), patch.object(Path, 'is_file', return_value=True), \
+             patch.object(Path, 'stat', return_value=MagicMock(st_size=len(data))), \
+             patch.object(Path, 'read_bytes', return_value=data), patch.object(repair.RepairReader, 'read', return_value=''), \
+             patch.object(repair.extractor, 'publication_number_on_page', side_effect=numbers), \
+             patch.object(repair.extractor, 'extract', side_effect=extract), patch.object(requests.Session, 'get') as get:
+            self.assertEqual(repair.main(), 0)
+        get.assert_not_called()
+        self.assertIs(readers[0], readers[1])
+        self.assertEqual([json.loads(line)['result']['status'] for line in stdout.getvalue().splitlines()], ['ready', 'ready'])
+
+    def test_download_uses_one_page_and_one_pdf_request(self):
+        page = response('<meta name="citation_pdf_url" content="https://patentimages.storage.googleapis.com/a.pdf">')
+        pdf = response('%PDF-1.4 content')
+        pdf.url = 'https://patentimages.storage.googleapis.com/a.pdf'
+        pdf._content_consumed = True
+        downloader = repair.PagePdfDownloader()
+        with patch.object(downloader.session, 'get', side_effect=[page, pdf]) as get, \
+             patch.object(Path, 'open', mock_open()) as output:
+            self.assertTrue(downloader.download_patent('CN222254999U'))
+        self.assertEqual([call.args[0] for call in get.call_args_list], [page.url, pdf.url])
+        output().write.assert_called_once_with(pdf.content)
+
+    def test_rate_limit_stops_at_first_response_on_page_or_pdf(self):
+        page = response('<a href="https://patentimages.storage.googleapis.com/a.pdf">PDF</a>')
+        for responses in ([], [page]):
+            limited = response('Too Many Requests')
+            limited.status_code = 429
+            limited.headers['Retry-After'] = '420'
+            limited._content_consumed = True
+            item = {'publication_number': 'CN222254999U', 'batch': 'batch', 'image_names': ['FT_1.JPG']}
+            stdout = io.StringIO()
+            with patch.object(repair.sys, 'argv', ['repair-download.py', '--single-stdin', '--pdf-only']), \
+                 patch.object(repair.sys, 'stdin', io.StringIO(json.dumps(item))), \
+                 patch.object(repair.sys, 'stdout', stdout), patch.object(Path, 'mkdir'), \
+                 patch.object(Path, 'exists', return_value=False), \
+                 patch.object(requests.Session, 'get', side_effect=responses + [limited]) as get:
+                self.assertEqual(repair.main(), 1)
+            record = json.loads(stdout.getvalue().splitlines()[0])
+            self.assertEqual(record['status'], 'rate_limited')
+            self.assertEqual(record['retry_after_seconds'], 420)
+            self.assertEqual(get.call_count, len(responses) + 1)
+
+    def test_retry_after_date_and_invalid_header(self):
+        with patch.object(repair.time, 'time', return_value=120):
+            self.assertEqual(repair.retry_after_seconds('Thu, 01 Jan 1970 00:05:00 GMT'), 180)
+        self.assertIsNone(repair.retry_after_seconds(None))
+        self.assertIsNone(repair.retry_after_seconds('invalid'))
+
+    def test_local_extraction_never_downloads_when_pdf_disappears(self):
+        item = {'publication_number': 'CN222254999U', 'batch': 'batch', 'image_names': ['FT_1.JPG']}
+        stdout = io.StringIO()
+        with patch.object(repair.sys, 'argv', ['repair-download.py', '--single-stdin', '--local-only']), \
+             patch.object(repair.sys, 'stdin', io.StringIO(json.dumps(item))), \
+             patch.object(repair.sys, 'stdout', stdout), patch.object(Path, 'mkdir'), \
+             patch.object(Path, 'exists', return_value=False), patch.object(requests.Session, 'get') as get:
+            self.assertEqual(repair.main(), 1)
+        get.assert_not_called()
+        self.assertEqual(json.loads(stdout.getvalue())['error_code'], 'local_pdf_missing')
+
     def test_pdf_only_does_not_extract_drawing_pages(self):
         doc = pymupdf.open()
         doc.new_page()
@@ -116,9 +230,12 @@ class RepairDownloadTests(unittest.TestCase):
         downloaded.ok = True
         downloaded.status_code = 200
         downloaded.url = url
-        downloaded.iter_content.return_value = iter([b'%PDF-1.4'])
+        downloaded.iter_content.return_value = iter([b'%PDF-1.4', b'content', b'%%EOF'])
         downloader.session.get = MagicMock(return_value=downloaded)
         self.assertEqual(downloader._retrieve_pdf_link('CN222254999U', page), url)
+        self.assertEqual(downloader._download_pdf_data(url, 'CN222254999U', page.url), b'%PDF-1.4content%%EOF')
+        downloader.session.get.assert_called_once()
+        self.assertIsNone(downloader._verified_pdf)
 
 
 if __name__ == '__main__':

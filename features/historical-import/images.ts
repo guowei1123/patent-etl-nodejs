@@ -66,6 +66,7 @@ export async function publishImages(
 ) {
   const plan = await imageAssetPlan(manifest, contents)
   const assets = new Map<number, { id: string; oss_key: string }>()
+  const pending: { key: string; index: number }[] = []
   // Materialize canonical drawings first; duplicate abstract references never upload a second object.
   for (const index of [...new Set(plan.map((item) => item.canonical))].sort(
     (a, b) =>
@@ -91,7 +92,7 @@ export async function publishImages(
         [key, image.content_hash],
       )
       if (conflict.rows.length) throw new Error('同名图片已有不同内容，请先清理原导入，避免覆盖共享资产')
-      await upload(key, contents[index], 'image/png')
+      pending.push({ key, index })
       const created = await client.query<{ id: string }>(
         `INSERT INTO cnipa.image_asset(oss_key,content_hash,content_type,size,width,height)
         VALUES($1,$2,'image/png',$3,$4,$5) ON CONFLICT(oss_key) DO UPDATE SET content_hash=EXCLUDED.content_hash RETURNING id`,
@@ -106,6 +107,16 @@ export async function publishImages(
       asset = { id: created.rows[0].id, oss_key: key }
     }
     assets.set(index, asset)
+  }
+  // Keep the locks until every upload in the group settles, even on failure.
+  for (let i = 0; i < pending.length; i += 8) {
+    const results = await Promise.allSettled(
+      pending.slice(i, i + 8).map(async ({ key, index }) =>
+        upload(key, contents[index], 'image/png'),
+      ),
+    )
+    const failed = results.find((item) => item.status === 'rejected')
+    if (failed) throw failed.reason
   }
   // Replacement is transactional: old references stay intact if any upload fails.
   await client.query(

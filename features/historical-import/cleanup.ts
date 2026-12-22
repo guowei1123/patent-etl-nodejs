@@ -1,6 +1,6 @@
 import pg from 'pg'
 import OSS from 'ali-oss'
-import { minioEndpointForKey } from '../../lib/oss-client.ts'
+import { minioEndpointForKey, storageObjectKey } from '../../lib/oss-client.ts'
 
 function pool() {
   return new pg.Pool(
@@ -51,7 +51,7 @@ async function removeObject(key: string) {
       accessKey: process.env.MINIO_ACCESS_KEY!,
       secretKey: process.env.MINIO_SECRET_KEY!,
     })
-    await client.removeObject(process.env.MINIO_BUCKET_NAME!, key)
+    await client.removeObject(process.env.MINIO_BUCKET_NAME!, storageObjectKey(key))
   } else {
     const options = {
       accessKeyId: process.env.CNIPA_OSS_ACCESS_KEY_ID!,
@@ -65,7 +65,7 @@ async function removeObject(key: string) {
     const client = new OSS(options) as unknown as {
       delete(name: string): Promise<unknown>
     }
-    await client.delete(key)
+    await client.delete(storageObjectKey(key))
   }
 }
 export async function cleanupObjects(jobId: string, approved: string[]) {

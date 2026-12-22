@@ -1,14 +1,17 @@
 /** Limit in-flight patents while starting each update as soon as its extraction is ready. */
-export async function runPipeline<T>(source:AsyncIterable<T>, concurrency:number, stopped:()=>boolean, work:(item:T)=>Promise<void>) {
+export async function runPipeline<T>(source:AsyncIterable<T>, concurrency:number, stopped:()=>boolean, work:(item:T)=>Promise<void>, onFailure?:()=>void) {
   const active=new Set<Promise<void>>()
   let failure:unknown
-  for await(const item of source) {
-    if(stopped() || failure) break
-    while(active.size>=concurrency) await Promise.race(active)
-    if(stopped() || failure) break
-    const job:Promise<void>=work(item).catch(error=>{failure=error}).finally(()=>{active.delete(job)})
-    active.add(job)
-  }
+  const fail=(error:unknown)=>{ failure??=error;onFailure?.() }
+  try {
+    for await(const item of source) {
+      if(stopped() || failure) break
+      while(active.size>=concurrency) await Promise.race(active)
+      if(stopped() || failure) break
+      const job:Promise<void>=work(item).catch(fail).finally(()=>{active.delete(job)})
+      active.add(job)
+    }
+  } catch(error) {fail(error)}
   await Promise.all(active)
   if(failure) throw failure
 }

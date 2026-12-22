@@ -107,6 +107,7 @@ export interface HistoryJob {
   updatedAt: string
   message: string
   processed: number
+  streamImages?: boolean
   config: SavedImportConfig
   summary: JobSummary
   sample: ImportRecord[]

@@ -1,10 +1,10 @@
 import type pg from 'pg'
 import { appendFile, writeFile } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
-import { createInterface } from 'node:readline'
 import path from 'node:path'
 import type { ImportConfig, ImportRecord } from './model.ts'
 import { applicationKey } from './identity.ts'
+import { parseJsonLines } from './json-lines.ts'
 
 // Lookup in bounded chunks by complete publication number; do not load the patent table into memory.
 export async function snapshotRequested(
@@ -20,10 +20,9 @@ export async function snapshotRequested(
   const errors = path.join(directory, 'database-errors.jsonl')
   await writeFile(target, '')
   await writeFile(errors, '')
-  const requested = createInterface({
-    input: createReadStream(path.join(directory, 'requested.jsonl'), 'utf8'),
-    crlfDelay: Infinity,
-  })
+  const requested = parseJsonLines(
+    createReadStream(path.join(directory, 'requested.jsonl'), 'utf8'),
+  ) as AsyncIterable<string>
   let chunk: string[] = []
   let checked = 0
   async function flush() {
@@ -48,15 +47,14 @@ export async function snapshotRequested(
     const rows = new Map<string, Array<ImportRecord & { id: string }>>()
     for (const row of result.rows)
       rows.set(row.publication, [...(rows.get(row.publication) || []), row])
+    await checkCancelled()
+    const recordLines: string[] = []
+    const errorLines: string[] = []
     for (const publication of chunk) {
       const matches = rows.get(publication) || []
       if (matches.length > 1) {
-        await appendFile(
-          errors,
-          JSON.stringify({
-            publication,
-            error: '数据库存在重复公开号，请核对冲突记录后重试',
-          }) + '\n',
+        errorLines.push(
+          JSON.stringify({ publication, error: '数据库存在重复公开号，请核对冲突记录后重试' }),
         )
         continue
       }
@@ -69,8 +67,7 @@ export async function snapshotRequested(
           /* Wait for valid metadata. */
         }
       }
-      await appendFile(
-        target,
+      recordLines.push(
         JSON.stringify({
           ...row,
           publication,
@@ -91,16 +88,17 @@ export async function snapshotRequested(
           metadataPending: !application || !row?.date || !row?.title,
           status: 'ready',
           reasons: [],
-        }) + '\n',
+        }),
       )
     }
+    if (recordLines.length) await appendFile(target, recordLines.join('\n') + '\n')
+    if (errorLines.length) await appendFile(errors, errorLines.join('\n') + '\n')
     checked += chunk.length
     chunk = []
     await report?.(checked)
   }
-  for await (const line of requested) {
-    await checkCancelled()
-    chunk.push(JSON.parse(line))
+  for await (const publication of requested) {
+    chunk.push(publication)
     if (chunk.length >= 250) await flush()
   }
   await flush()
