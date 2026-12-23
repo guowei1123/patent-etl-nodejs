@@ -63,10 +63,99 @@ def date(value):
         raise ValueError("公开／公告日期无效")
 
 
+COUNTRIES = {'中国': 'CN', '美国': 'US', '日本': 'JP', '韩国': 'KR', '德国': 'DE',
+             '法国': 'FR', '英国': 'GB', '欧洲专利局': 'EP', '瑞士': 'CH', '加拿大': 'CA',
+             '中国台湾': 'TW', '中国香港': 'HK', '国际局': 'WO'}
+
+
+def country_code(value):
+    value = value.strip().upper()
+    return COUNTRIES.get(value, value if re.fullmatch('[A-Z]{2}', value) else '')
+
+
+def extra_metadata(field):
+    def text(key):
+        v = field(key)
+        return '' if v is None else str(v).strip()
+
+    def items(key, sep=r'[;；\n]+'):
+        return [s.strip() for s in re.split(sep, text(key)) if s.strip()]
+
+    def dated(value, label):
+        try:
+            return date(value)
+        except ValueError:
+            raise ValueError(label + '无效')
+
+    def compact(**values):
+        return {k: v for k, v in values.items() if v is not None and v != '' and v != []}
+
+    # 申请国家与申请人国籍、公开国别各自独立。
+    prefix = re.match(r'^([A-Z]{2})\s*\d', text('application').upper())
+    typ = text('appType')
+    code = {'实用新型': '20', '实用新型专利': '20', '发明': '10', '发明专利': '10',
+            '发明申请': '10', '发明授权': '10', '发明公开': '10'}.get(typ, typ)
+    main = compact(app_date=dated(field('appDate'), '申请日') if text('appDate') else '',
+                   app_type=code, app_country=country_code(text('appCountry')) if text('appCountry')
+                   else (prefix[1] if prefix else ''))
+    for key, col in [('claimCount', 'claim_count'), ('independentCount', 'independent_claim_count')]:
+        if re.fullmatch(r'\d{1,8}(?:\.0+)?', text(key)):
+            main[col] = int(float(text(key)))
+
+    # 多项优先权以组合列逐条解析，单独的日期列可能只有最早日期。
+    numbers, dates, countries = items('priorityNumber'), items('priorityDate'), items('priorityCountry')
+    combined = items('priorityInfo')
+    priorities = []
+    for i in range(max(len(numbers), len(combined), len(dates))):
+        value = combined[i] if i < len(combined) else ''
+        match = re.fullmatch(r'(.+?)\s+(\d{8}|\d{4}[-/]\d{1,2}[-/]\d{1,2})', value)
+        number = match[1] if match else (numbers[i] if i < len(numbers) else value)
+        day = match[2] if match else (dates[i] if i < len(dates) and len(dates) == max(len(numbers),len(combined),len(dates)) else '')
+        prefix = re.match(r'^([A-Za-z]{2})\s*(?=\d)', number)
+        country = prefix[1].upper() if prefix else (country_code(countries[i]) if i < len(countries) else '')
+        priorities.append(compact(country=country, doc_number=number[prefix.end():] if prefix else number,
+                                  date=dated(day, '优先权日') if day else '', sequence=str(i+1)))
+    if priorities:
+        main['priority_info'] = {'priorities': priorities}
+
+    def parties(key):
+        names = items(key)
+        def aligned(values, index):
+            return values[index] if len(values) == len(names) else ''
+        addresses = items(key+'Address')
+        result = []
+        for i, name in enumerate(names):
+            address = aligned(addresses, i)
+            postal = re.match(r'^(\d{6})\b', address)
+            row = compact(name=name, address=address, postcode=postal[1] if postal else '')
+            if key == 'applicant':
+                row.update(compact(country=country_code(aligned(items('applicantCountry', r'[,，;；\n]+'), i)),
+                    province=text('applicantProvince').split(';')[0].strip() if len(names)==1 else '',
+                    city=aligned(items('applicantCity'), i).strip('[]'),
+                    county=aligned(items('applicantCounty'), i).strip('[]')))
+            result.append(row)
+        return result
+
+    agencies, agents = items('agency'), items('agent')
+    if len(agencies) == 1 and agents:
+        agencies *= len(agents)
+    if agencies and agents and len(agencies) != len(agents):
+        agents = [''] * len(agencies) + agents
+    citations = []
+    for value in items('citation', r'[;；,，\n]+'):
+        m = re.fullmatch(r'([A-Z]{2})([A-Z0-9./-]*?\d)([A-Z]\d?)?', re.sub(r'\s+', '', value.upper()))
+        if m:
+            citations.append(compact(country=m[1], doc_number=m[2], kind=m[3]))
+    return compact(patent=main or None, applicant=parties('applicant'),
+                   agent=[compact(agency=a, agent=b) for a,b in zip_longest(agencies, agents)],
+                   examiner=[{'name': n} for n in items('examiner')],
+                   assignee=parties('assignee'), citation=citations)
+
+
 def files(source, extension):
     path = Path(source)
     result = sorted(path.rglob(f"*{extension}")) if path.is_dir() else [path]
-    result = [p for p in result if p.is_file() and p.suffix.lower() == extension and not p.name.startswith("~$")]
+    result = [p for p in result if p.is_file() and p.name.lower().endswith(extension) and not p.name.startswith("~$")]
     if not result:
         raise ValueError(f"来源中未找到 {extension} 文件")
     return result
@@ -355,10 +444,11 @@ def prepare_records(config, output, parent_exited, connection, resources):
                               "source": f"{path}::{sheet.title}::row={row_number}"}
                     for key in ("title", "abstract", "applicant", "inventor", "ipc"):
                         record[key] = str(field(key) or "").strip()
+                    record['extra'] = extra_metadata(field)
                     old = connection.execute("SELECT data FROM metadata WHERE pub=?", (pub,)).fetchone()
                     if old:
                         previous = json.loads(old[0])
-                        if any(previous[k] != record[k] for k in ("application", "kind", "date", "grant", "title")):
+                        if any(previous.get(k) != record.get(k) for k in ("application", "kind", "date", "grant", "title", "extra")):
                             connection.execute("UPDATE metadata SET conflict=1 WHERE pub=?", (pub,))
                     else:
                         connection.execute("INSERT INTO metadata(pub,app,data) VALUES (?,?,?)", (pub, app, json.dumps(record, ensure_ascii=False)))

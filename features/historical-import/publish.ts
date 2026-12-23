@@ -16,6 +16,7 @@ import type { putPatentImage } from '../../lib/oss-client.ts'
 import { publishImages } from './images.ts'
 import { applicationKey, applicationSql, documentNumbers } from './identity.ts'
 import { writeMetadataRelations } from './metadata-relations.ts'
+import { extraColumns, extraValues, writeExtraRelations } from './extra-metadata.ts'
 import { historicalClaims, historicalDescription, writeHistoricalClaims } from './structured-text.ts'
 export { applicationSql } from './identity.ts'
 
@@ -166,6 +167,7 @@ export async function publishRecord(
               ipc: record.ipc,
               grant: record.grant,
               grantDate: record.grantDate,
+              extra: record.extra,
               raw: record.raw,
             }
           : null,
@@ -327,8 +329,8 @@ export async function publishRecord(
     if (!id) {
       const created = await client.query<{ id: string }>(
         `INSERT INTO cnipa.patent
-        (doc_number,kind,pub_country,pub_date,app_number,title,abstract,description,claims,batch_id,source_file,grant_number,grant_date,lang)
-        VALUES ($1,$2,'CN',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'zh') RETURNING id`,
+        (doc_number,kind,pub_country,pub_date,app_number,title,abstract,description,claims,batch_id,source_file,grant_number,grant_date,lang,${extraColumns})
+        VALUES ($1,$2,'CN',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'zh',${extraValues('$13::jsonb')}) RETURNING id`,
         [
           digits,
           record.kind,
@@ -342,6 +344,7 @@ export async function publishRecord(
           record.source,
           record.grant || null,
           record.grantDate || null,
+          metadata ? record.extra?.patent ?? null : null,
         ],
       )
       id = created.rows[0].id
@@ -359,6 +362,7 @@ export async function publishRecord(
         description=COALESCE($4::jsonb,description),claims=COALESCE($5::jsonb,claims),app_number=COALESCE(NULLIF($6,''),app_number),
         pub_date=CASE WHEN $11::boolean THEN COALESCE(NULLIF($7,''),pub_date) ELSE COALESCE(NULLIF(pub_date,''),NULLIF($7,'')) END,
         grant_number=COALESCE(NULLIF($8,''),grant_number),grant_date=COALESCE(NULLIF($9,''),grant_date),
+        ${extraValues('$12::jsonb','patent')},
         batch_id=CASE WHEN $11::boolean THEN $10 ELSE batch_id END,updated_at=now() WHERE id=$1`,
         [
           id,
@@ -372,6 +376,7 @@ export async function publishRecord(
           record.grantDate,
           batch,
           !existing?.ftp_folder,
+          record.extra?.patent ?? null,
         ],
       )
     }
@@ -385,7 +390,10 @@ export async function publishRecord(
       const rows = historicalClaims(record.claims)
       if (rows.length || !isNewPatent) await writeHistoricalClaims(client, id!, rows)
     }
-    if (metadata) await writeMetadataRelations(client, id!, record, isNewPatent)
+    if (metadata) {
+      await writeMetadataRelations(client, id!, record, isNewPatent)
+      await writeExtraRelations(client, [{ id: id!, extra: record.extra }])
+    }
     if (manifest) {
       await publishImages(
         client,

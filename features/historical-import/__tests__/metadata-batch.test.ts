@@ -183,11 +183,19 @@ describe.skipIf(process.env.HISTORY_BATCH_TEST !== '1')(
       CREATE TABLE cnipa.patent(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),doc_number text NOT NULL,
         kind text,pub_country text,pub_date text,app_number text,title text,abstract text,description jsonb,
         claims jsonb,batch_id text,source_file text,grant_number text,grant_date text,lang text,
+        app_date text,app_type text,app_country text,priority_info jsonb,status text,
+        claim_count int,independent_claim_count int,
         updated_at timestamptz DEFAULT now(),UNIQUE(doc_number,kind));
       CREATE TABLE cnipa.image_asset(id uuid PRIMARY KEY,oss_key text);
       CREATE TABLE cnipa.patent_image(patent_id uuid,asset_id uuid,oss_key text,image_role text);
       CREATE TABLE cnipa.patent_applicant(patent_id uuid REFERENCES cnipa.patent(id),name text);
       CREATE TABLE cnipa.patent_inventor(LIKE cnipa.patent_applicant INCLUDING ALL);
+      ALTER TABLE cnipa.patent_applicant ADD address text, ADD province text, ADD city text,
+        ADD county text, ADD postcode text, ADD country text;
+      CREATE TABLE cnipa.patent_agent(patent_id uuid,agency text,agent text);
+      CREATE TABLE cnipa.patent_assignee(LIKE cnipa.patent_applicant);
+      CREATE TABLE cnipa.patent_citation(patent_id uuid,country text,doc_number text,kind text,pub_date date);
+      CREATE TABLE cnipa.patent_examiner(patent_id uuid,name text);
       CREATE TABLE cnipa.patent_ipc(patent_id uuid REFERENCES cnipa.patent(id),ipc_code text,code_norm text);`)
       await setupHistorySchema(pool)
     }, 30000)
@@ -392,6 +400,29 @@ describe.skipIf(process.env.HISTORY_BATCH_TEST !== '1')(
         batches,
       )
       expect(results).toEqual([{ skipped: false, removed: 0 }])
+    })
+    it('批量写入与单件补录保留状态和已有字段，关联表不重复', async () => {
+      const r = record(710)
+      r.extra = {
+        patent: { app_date: '2019-11-01', app_type: '10', app_country: 'CN', status: '错误' },
+        applicant: [{ name: '甲', city: '厦门' }],
+        agent: [{ agency: '机构', agent: '代理人' }],
+        assignee: [{ name: '受让人' }],
+        citation: [{ country: 'CN', doc_number: '1234567', kind: 'B' }],
+        examiner: [{ name: '审查员' }],
+      }
+      await publishMetadataBatch(pool, [r], config, 'bulk', batches)
+      const { rows: [p] } = await pool.query("SELECT * FROM cnipa.patent WHERE doc_number='9000710'")
+      expect(p).toMatchObject({ app_date: '2019-11-01', app_type: '10', app_country: 'CN', status: null })
+      await pool.query("UPDATE cnipa.patent SET status='C' WHERE id=$1", [p.id])
+      r.extra.patent = { app_date: '2020-01-01', claim_count: 6 }
+      await publishRecord(pool, r, config, 'single', async () => { throw new Error() }, 0, batches)
+      expect((await pool.query('SELECT * FROM cnipa.patent WHERE id=$1', [p.id])).rows[0])
+        .toMatchObject({ status: 'C', app_date: '2019-11-01', claim_count: 6 })
+      expect((await pool.query("SELECT city FROM cnipa.patent_applicant WHERE patent_id=$1 AND name='甲'", [p.id])).rows)
+        .toEqual([{ city: '厦门' }])
+      for (const table of ['agent', 'assignee', 'citation', 'examiner'])
+        expect((await pool.query(`SELECT * FROM cnipa.patent_${table} WHERE patent_id=$1`, [p.id])).rowCount).toBe(1)
     })
     it('compares bounded COPY and individual throughput', async () => {
       const rows = Array.from({ length: 200 }, (_, i) => record(1000 + i))

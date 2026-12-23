@@ -15,6 +15,28 @@ export const configSchema = z
       date: z.string().min(1).default('公开(公告)日'),
       grant: z.string().default('授权公告号'),
       grantDate: z.string().default('授权公告日'),
+      appDate: z.string().default('申请日'),
+      appType: z.string().default('专利类型'),
+      appCountry: z.string().default('申请国家'),
+      priorityInfo: z.string().default('优先权信息'),
+      priorityNumber: z.string().default('优先权号'),
+      priorityDate: z.string().default('优先权日'),
+      priorityCountry: z.string().default('优先权国别'),
+      applicantAddress: z.string().default('申请人地址(原始)'),
+      applicantCountry: z.string().default('申请人国家/地区'),
+      applicantProvince: z.string().default('申请人省市代码'),
+      applicantCity: z.string().default('中国申请人地市'),
+      applicantCounty: z.string().default('中国申请人区县'),
+      agency: z.string().default('代理机构'),
+      agent: z.string().default('代理人'),
+      examiner: z.string().default('审查员'),
+      assignee: z.string().default('当前权利人')
+        .transform((label) => label.trim() === '受让人' ? '当前权利人' : label),
+      assigneeAddress: z.string().default('当前专利权人地址')
+        .transform((label) => label.trim() === '受让人地址' ? '当前专利权人地址' : label),
+      citation: z.string().default('引证专利'),
+      claimCount: z.string().default('权利要求数量'),
+      independentCount: z.string().default('独立权利要求数量'),
       abstract: z.string().default('摘要(中文)'),
       applicant: z.string().default('申请人'),
       inventor: z.string().default('发明人'),
@@ -75,6 +97,14 @@ export interface ImportRecord {
   ipc: string
   grant: string
   grantDate: string
+  extra?: {
+    patent?: Record<string, unknown>
+    applicant?: Record<string, string>[]
+    agent?: Record<string, string>[]
+    examiner?: Record<string, string>[]
+    assignee?: Record<string, string>[]
+    citation?: Record<string, string>[]
+  }
   description: string
   claims: string
   raw: Record<string, unknown>

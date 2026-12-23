@@ -1,4 +1,5 @@
 import type pg from 'pg'
+import { ipcNorm } from './extra-metadata.ts'
 import type { ImportRecord } from './model.ts'
 
 function names(value: string) {
@@ -40,7 +41,7 @@ export async function writeMetadataRelations(
   }
   const codes = new Map<string, string>()
   for (const code of names(record.ipc)) {
-    const normalized = code.replace(/\s/g, '').toUpperCase()
+    const normalized = ipcNorm(code)
     if (!codes.has(normalized)) codes.set(normalized, code)
   }
   if (codes.size)

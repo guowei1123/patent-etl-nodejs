@@ -114,7 +114,7 @@ export default function HistoricalImportPage() {
   const [separateTextSources, setSeparateTextSources] = useState(false)
   const sharedTextSource = config.stage === 'text' && !separateTextSources
   function loadConfig(saved: ImportConfig) {
-    setConfig(saved)
+    setConfig({ ...saved, columns: configSchema.shape.columns.parse(saved.columns) })
     setSeparateTextSources(
       saved.descriptionPath !== saved.claimsPath ||
         saved.descriptionKey !== saved.claimsKey,
@@ -348,6 +348,26 @@ export default function HistoricalImportPage() {
     ['date', '公开（公告）日'],
     ['grant', '授权公告号'],
     ['grantDate', '授权公告日'],
+    ['appDate', '申请日'],
+    ['appType', '专利类型'],
+    ['appCountry', '申请国家'],
+    ['priorityInfo', '优先权信息'],
+    ['priorityNumber', '优先权号'],
+    ['priorityDate', '优先权日'],
+    ['priorityCountry', '优先权国别'],
+    ['applicantAddress', '申请人地址(原始)'],
+    ['applicantCountry', '申请人国家/地区'],
+    ['applicantProvince', '申请人省市代码'],
+    ['applicantCity', '中国申请人地市'],
+    ['applicantCounty', '中国申请人区县'],
+    ['agency', '代理机构'],
+    ['agent', '代理人'],
+    ['examiner', '审查员'],
+    ['assignee', '当前权利人'],
+    ['assigneeAddress', '当前专利权人地址'],
+    ['citation', '引证专利'],
+    ['claimCount', '权利要求数量'],
+    ['independentCount', '独立权利要求数量'],
     ['abstract', '中文摘要'],
     ['applicant', '申请人'],
     ['inventor', '发明人'],
@@ -513,6 +533,9 @@ export default function HistoricalImportPage() {
               {['metadata', 'all'].includes(config.stage) && (
                 <FieldSet>
                   <FieldLegend>Excel 列名</FieldLegend>
+                  <FieldDescription>
+                    申请日与公告日分别导入。缺少申请国家时从申请号前缀识别。缺列不清空已有数据，法律状态仅保留在来源记录中。
+                  </FieldDescription>
                   <FieldGroup className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                     {mapping.map(([key, label]) => (
                       <Field key={key}>

@@ -63,6 +63,23 @@ def fixture(name, metadata, body_numbers):
 
 
 class HistoryPrepareTests(unittest.TestCase):
+    def test_excel_batch_fields_without_status(self):
+        values = dict(application='CN201721383124.8', appDate=datetime(2017, 10, 24),
+                      appType='实用新型', legalStatus='有效', docStatus='C',
+                      priorityInfo='JP2016180567 20160915; JP2017158118 20170818',
+                      priorityDate='20160915', applicant='甲', applicantCountry='日本',
+                      applicantCity='[厦门]', agency='机构', agent='张三；李四',
+                      citation='CN1234567B;US1234567A1', claimCount=4)
+        result = prepare.extra_metadata(values.get)
+        self.assertEqual(result['patent'], dict(app_date='2017-10-24', app_country='CN',
+            app_type='20', claim_count=4, priority_info={'priorities': [
+                dict(country='JP', doc_number='2016180567', date='2016-09-15', sequence='1'),
+                dict(country='JP', doc_number='2017158118', date='2017-08-18', sequence='2')]}))
+        self.assertEqual(result['applicant'], [dict(name='甲', country='JP', city='厦门')])
+        self.assertEqual(result['agent'][1], dict(agency='机构', agent='李四'))
+        self.assertEqual(result['citation'][1], dict(country='US', doc_number='1234567', kind='A1'))
+        self.assertEqual(prepare.extra_metadata({}.get), {})
+
     def test_fast_excel_preserves_dates_cached_values_and_blank_row_positions(self):
         root, _, _ = fixture("fast-excel", [], [])
         path = root / "reader.xlsx"

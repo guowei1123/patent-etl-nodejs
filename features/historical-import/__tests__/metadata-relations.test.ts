@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { writeMetadataRelations } from '../metadata-relations'
+import { configSchema } from '../model'
 
 describe('批量写入专利关联信息', () => {
+  it('新建任务和复用旧列名均读取当前权利人及对应地址', () => {
+    for (const columns of [{}, { assignee: '受让人', assigneeAddress: '受让人地址' }]) {
+      expect(configSchema.parse({ stage: 'metadata', excelPath: 'test.xlsx', columns }).columns)
+        .toMatchObject({ assignee: '当前权利人', assigneeAddress: '当前专利权人地址' })
+    }
+  })
   it('全新专利不扫描旧关联表，仍对输入去重', async () => {
     const query = vi.fn()
     await writeMetadataRelations(

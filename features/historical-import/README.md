@@ -63,7 +63,11 @@ node --env-file=.env scripts/backfill-history-text.mjs --apply
 
 ## 数据与代码
 
-核心字段写入现有 `cnipa.patent` 和申请人、发明人、IPC 子表；Excel 其他字段完整保存为 JSON 到 `cnipa.history_import_source.metadata`，不会自动扩展现有搜索筛选字段。附图沿用 `cnipa.image_asset`、`cnipa.patent_image`，现有详情页可展示。
+基础信息沿用批次导入的 `cnipa.patent` 和关联表。申请日取 Excel「申请日」，专利类型按发明 `10`、实用新型 `20` 转换。申请国家缺列时从申请号的国家前缀读取。多项优先权优先按「优先权信息」中的号码与日期逐项组合，写入 `priority_info.priorities`。以上字段和权项数量在基础信息阶段仅补空值。法律状态保留在 `cnipa.history_import_source.metadata`，不写入或修改主表 `status`。
+
+按完整公开号匹配本库专利，再以本库 UUID 关联申请人、发明人、IPC、代理机构与代理人、审查员、当前权利人和引证专利。历史导入将 Excel「当前权利人」「当前专利权人地址」写入 `cnipa.patent_assignee`，反映数据导出时的权利人。当前权利人为空时不新增关联，历次受让人仅保留在原始记录里。多人地址无法逐项对应时保留原始列。批次导入仍读取公告 XML 的 Assignee。附图沿用 `cnipa.image_asset`、`cnipa.patent_image`。
+
+旧数据补录请用原 Excel 新建基础信息任务并重新预览。续跑旧任务会使用原候选清单。若同一份 Parquet 含「公开号」「说明书」「权利要求书」，正文阶段的说明书和权利要求路径都填写该文件或同一目录，程序会一次读取两列。
 
 `cnipa.history_import_source` 保存任务、公告批次、完整公开号、来源文件、原始字段、内容指纹和 PDF 来源。`cnipa.history_import_part` 按专利记录保存基础信息、说明书、权利要求、附图及任务阶段的完成状态与指纹。`cnipa.history_image_cleanup` 保存待清理对象。
 

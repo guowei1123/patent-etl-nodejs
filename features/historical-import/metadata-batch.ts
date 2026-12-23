@@ -11,6 +11,8 @@ import {
   type SavedImportConfig,
 } from './model.ts'
 
+import { extraColumns, extraValues, ipcNorm, writeExtraRelations } from './extra-metadata.ts'
+
 export class IndividualMetadataRequired extends Error {}
 
 // Match publishRecord's metadata-stage fingerprint, including the cleanup policy.
@@ -32,6 +34,7 @@ export function metadataFingerprint(
           ipc: r.ipc,
           grant: r.grant,
           grantDate: r.grantDate,
+          extra: r.extra,
           raw: r.raw,
         },
         description: '',
@@ -183,7 +186,7 @@ export async function publishMetadataBatch(
         for (const grant of grants.rows) completeGrants.add(grant.application)
       }
     }
-    const plans: Record<string, unknown>[] = []
+    const plans: (Record<string, unknown> & {id:string;extra?:ImportRecord['extra']})[] = []
     const results = candidates.map(({ record: r, input, stored: p, date, application }) => {
       // A write or cleanup could change a later version of the same application.
       const checkCleanup = config.cleanupApplications && application && /^[ABC]/.test(r.kind)
@@ -201,7 +204,7 @@ export async function publishMetadataBatch(
       for (const b of [batch, p?.batch_id]) if (b) batches.add(b)
       const ipc = new Map<string, string>()
       for (const c of split(r.ipc)) {
-        const norm = c.replace(/\s/g, '').toUpperCase()
+        const norm = ipcNorm(c)
         if (!ipc.has(norm)) ipc.set(norm, c)
       }
       plans.push({
@@ -233,10 +236,11 @@ export async function publishMetadataBatch(
         WHEN data->>'kind' ~ '^[BC]' THEN 'invention' ELSE 'utility_model' END,'importing',0,now()
         FROM history_metadata_input WHERE data->>'batch' IS NOT NULL ON CONFLICT(batch_code) DO NOTHING`)
       await client.query(`INSERT INTO cnipa.patent(id,doc_number,kind,pub_country,pub_date,app_number,
-        title,abstract,batch_id,source_file,grant_number,grant_date,lang)
+        title,abstract,batch_id,source_file,grant_number,grant_date,lang,${extraColumns})
         SELECT (data->>'id')::uuid,data->>'digits',data->>'kind','CN',NULLIF(data->>'date',''),
         NULLIF(data->>'application',''),NULLIF(data->>'title',''),NULLIF(data->>'abstract',''),
-        data->>'batch',data->>'source',NULLIF(data->>'grant',''),NULLIF(data->>'grantDate',''),'zh'
+        data->>'batch',data->>'source',NULLIF(data->>'grant',''),NULLIF(data->>'grantDate',''),'zh',
+        ${extraValues("data->'extra'->'patent'")}
         FROM history_metadata_input WHERE (data->>'isNew')::boolean`)
       await client.query(`UPDATE cnipa.patent p SET title=COALESCE(NULLIF(t.data->>'title',''),p.title),
         abstract=COALESCE(NULLIF(t.data->>'abstract',''),p.abstract),
@@ -247,6 +251,7 @@ export async function publishMetadataBatch(
         grant_number=COALESCE(NULLIF(t.data->>'grant',''),p.grant_number),
         grant_date=COALESCE(NULLIF(t.data->>'grantDate',''),p.grant_date),
         batch_id=CASE WHEN (t.data->>'preserveBatch')::boolean THEN p.batch_id ELSE t.data->>'batch' END,
+        ${extraValues("t.data->'extra'->'patent'",'p')},
         updated_at=now() FROM history_metadata_input t WHERE p.id=(t.data->>'id')::uuid
         AND NOT (t.data->>'isNew')::boolean`)
       for (const [table, field] of [
@@ -261,6 +266,7 @@ export async function publishMetadataBatch(
             WHERE e.patent_id=(t.data->>'id')::uuid AND e.name=n.name LIMIT 1
           ) existing ON true
           WHERE existing.found IS NULL`)
+      await writeExtraRelations(client, plans)
       await client.query(`INSERT INTO cnipa.patent_ipc(patent_id,ipc_code,code_norm)
         SELECT (t.data->>'id')::uuid,c->>'code',c->>'norm' FROM history_metadata_input t
         CROSS JOIN LATERAL jsonb_array_elements(t.data->'codes') c
