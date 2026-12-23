@@ -5,7 +5,7 @@ import { getTask, preview, startTask, stopTask } from '@/features/patent-image-r
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
-const schema = z.object({ mode:z.enum(['preview','download','apply','apply-batch']), number:z.string().max(24).optional(), limit:z.number().int().min(0).max(10000), delay:z.number().finite().min(0), proxy:z.string().max(80), retry:z.boolean(),recheckMissing:z.boolean().optional(),concurrency:z.number().int().min(1).optional() }).refine(value=>value.mode==='download'||value.limit>=1)
+const schema = z.object({ mode:z.enum(['preview','download','apply','apply-batch']), pipelineScope:z.enum(['combined','pdf-only','local-only']).optional(),number:z.string().max(24).optional(), limit:z.number().int().min(0).max(10000), delay:z.number().finite().min(0), proxy:z.string().max(80), retry:z.boolean(),recheckMissing:z.boolean().optional(),concurrency:z.number().int().min(1).optional() }).refine(value=>value.mode==='download'||value.limit>=1)
 export async function GET(request: NextRequest) {
   try {
     if(request.nextUrl.searchParams.get('type')==='settings') return NextResponse.json({data:getRepairPaths()})

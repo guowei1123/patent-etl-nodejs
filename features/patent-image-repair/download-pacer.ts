@@ -10,7 +10,11 @@ export type DownloadStats = {
   retryNumber?:string
 }
 
-export type Cooldown = { until:number; strikes:number; intervalSeconds:number }
+export type Cooldown = { until:number; strikes:number; intervalSeconds:number; startedAt?:number }
+
+function cooldownSeconds(retryAfter?:number|null) {
+  return Math.max(60,Number.isFinite(retryAfter)?retryAfter!:0)
+}
 
 const recoverySteps=[20,15,10,5,3,2,1]
 
@@ -36,22 +40,27 @@ export class DownloadPacer {
     this.stats={intervalSeconds:initial,cooldownUntil:0,limited:0,downloaded:0,cached:0,waiting:0,extracting:0,updating:0}
   }
 
-  restore(saved:Cooldown) {
+  restore(saved:Cooldown,retryAfter?:number|null) {
     this.strikes=saved.strikes
-    this.stats.cooldownUntil=saved.until
+    // Old reports stored the deadline but not the time of the 429.
+    const legacySeconds=[300,600,1200,1800][saved.strikes-1]
+    const until=saved.startedAt===undefined && legacySeconds
+      ? saved.until-Math.max(0,legacySeconds-cooldownSeconds(retryAfter))*1000
+      : saved.until
+    this.stats.cooldownUntil=until>Date.now()?until:0
     this.stats.intervalSeconds=Math.max(this.initial,saved.intervalSeconds)
   }
 
   limit(number:string, retryAfter?:number|null):Cooldown {
     this.successes=0
     this.strikes=Math.min(this.strikes+1,4)
-    const fallback=[300,600,1200,1800][this.strikes-1]
-    const seconds=Math.max(fallback,Number.isFinite(retryAfter)?retryAfter!:0)
+    const startedAt=Date.now()
+    const seconds=cooldownSeconds(retryAfter)
     this.stats.limited++
     this.stats.retryNumber=number
-    this.stats.cooldownUntil=Date.now()+seconds*1000
+    this.stats.cooldownUntil=startedAt+seconds*1000
     this.stats.intervalSeconds=Math.min(Math.max(60,this.initial),this.stats.intervalSeconds+5)
-    return {until:this.stats.cooldownUntil,strikes:this.strikes,intervalSeconds:this.stats.intervalSeconds}
+    return {startedAt,until:this.stats.cooldownUntil,strikes:this.strikes,intervalSeconds:this.stats.intervalSeconds}
   }
 
   finish(success:boolean) {

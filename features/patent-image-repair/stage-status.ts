@@ -5,7 +5,7 @@ export type StageStats = {
   partial:number
   skippedCompleted:number
   databaseMissing:number
-  sms: { cleaned:number; objects:number; alreadyCleaned:number; failed:number }
+  sms: { cleaned:number; objects:number; alreadyCleaned:number; failed:number; corrupt:number; corruptObjects:number; skippedOnly:number }
   drawing: { replaced:number; images:number; alreadyUpdated:number; missing:number; failed:number }
 }
 
@@ -14,12 +14,14 @@ export type PipelineItem = {
   batch:string
   image_names:string[]
   repair_status?:string
+  pdf_downloaded?:boolean
   storage_note?:string
   sms_cleanup_status?:string
 }
 
 export type Stages = {
-  sms_status:'not_required'|'pending'|'completed'|'failed'
+  sms_status:'not_required'|'pending'|'completed'|'corrupt_skipped'|'failed'
+  sms_corrupt_keys?:string[]
   drawing_status:'not_required'|'pending'|'replaced'|'already_updated'|'storage_missing'|'failed'|'transient_failure'|'rate_limited'
   sms_objects?:number
   drawing_images?:number
@@ -40,6 +42,7 @@ export function planStages(item:PipelineItem, previous:HistoryRecord|undefined, 
   const smsOnly=names.length>0 && names.length===item.image_names.length
   const oldNames=previous?.image_names
   const sameSms=names.length>0 && (!oldNames || smsNames(oldNames).join(',')===names.join(','))
+  const smsCorrupt=sameSms && (previous?.sms_status==='corrupt_skipped' || item.sms_cleanup_status==='重名正文图损坏已跳过')
   const smsDone=sameSms && (item.sms_cleanup_status==='重名正文图已清理' ||
     previous?.sms_status==='completed' || previous?.status==='storage_missing' && !previous.sms_status)
   const recheckOriginalPath=previous?.status==='storage_missing' && previous.storage_scope!=='original'
@@ -54,7 +57,8 @@ export function planStages(item:PipelineItem, previous:HistoryRecord|undefined, 
     (!previous?.drawing_status && previous?.status==='failed' && !previous.error?.includes('正文图片待处理')) ||
     (!names.length && !previous && downloadFailed))
   const stages:Stages={
-    sms_status:!names.length?'not_required':smsDone?'completed':'pending',
+    sms_status:!names.length?'not_required':smsCorrupt?'corrupt_skipped':smsDone?'completed':'pending',
+    sms_corrupt_keys:smsCorrupt?previous?.sms_corrupt_keys:undefined,
     drawing_status:smsOnly?'not_required':missing?'storage_missing':failed?'failed':'pending',
   }
   return { stages, retryConfiguration, recheckOriginalPath, needsWork:!blocked && (stages.sms_status==='pending' || stages.drawing_status==='pending') }

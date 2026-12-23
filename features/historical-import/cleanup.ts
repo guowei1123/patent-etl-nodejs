@@ -23,12 +23,13 @@ export async function cleanupCandidates(jobId: string) {
   const db = pool()
   try {
     const table = await db.query(
-      "SELECT to_regclass('cnipa.history_image_cleanup') AS name",
+      "SELECT to_regclass('cnipa.history_image_cleanup') AS name,to_regclass('cnipa.history_pending_image') AS pending",
     )
     if (!table.rows[0].name) return [] as string[]
     const result = await db.query<{ oss_key: string }>(
       `SELECT c.oss_key FROM cnipa.history_image_cleanup c WHERE c.job_id=$1 AND c.status='pending'
       AND NOT EXISTS(SELECT 1 FROM cnipa.patent_image i LEFT JOIN cnipa.image_asset a ON a.id=i.asset_id WHERE COALESCE(a.oss_key,i.oss_key)=c.oss_key)
+      ${table.rows[0].pending ? 'AND NOT EXISTS(SELECT 1 FROM cnipa.history_pending_image h JOIN cnipa.image_asset a ON a.id=h.asset_id WHERE a.oss_key=c.oss_key)' : ''}
       ORDER BY c.oss_key LIMIT 100`,
       [jobId],
     )
@@ -90,7 +91,12 @@ export async function cleanupObjects(jobId: string, approved: string[]) {
           `SELECT i.id FROM cnipa.patent_image i LEFT JOIN cnipa.image_asset a ON a.id=i.asset_id WHERE COALESCE(a.oss_key,i.oss_key)=$1 LIMIT 1`,
           [key],
         )
-        if (!referenced.rowCount) {
+        const pending = await client.query("SELECT to_regclass('cnipa.history_pending_image') AS pending")
+        const protectedAsset = pending.rows[0]?.pending && (await client.query(
+          'SELECT 1 FROM cnipa.history_pending_image h JOIN cnipa.image_asset a ON a.id=h.asset_id WHERE a.oss_key=$1 LIMIT 1',
+          [key],
+        )).rowCount
+        if (!referenced.rowCount && !protectedAsset) {
           await removeObject(key)
           await client.query('DELETE FROM cnipa.image_asset WHERE oss_key=$1', [
             key,

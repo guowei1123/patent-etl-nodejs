@@ -57,7 +57,7 @@ export async function imageAssetPlan(
 
 export async function publishImages(
   client: pg.PoolClient,
-  patentId: string,
+  patentId: string | null,
   batch: string,
   manifest: PdfManifest,
   contents: Buffer[],
@@ -118,6 +118,25 @@ export async function publishImages(
     const failed = results.find((item) => item.status === 'rejected')
     if (failed) throw failed.reason
   }
+  // 暂存区不生成占位专利。仅在同一事务内替换该公开号已成功处理的清单。
+  await client.query('DELETE FROM cnipa.history_pending_image WHERE publication=$1', [manifest.patent_number])
+  if (!patentId) {
+    for (const item of plan) {
+      const image = manifest.images[item.canonical]
+      await client.query(
+        `INSERT INTO cnipa.history_pending_image(publication,job_id,position,asset_id,link)
+         VALUES($1,$2,$3,$4,$5::jsonb)`,
+        [manifest.patent_number, jobId, item.index, assets.get(item.canonical)!.id, JSON.stringify({
+          file_name: item.image.file_name, is_abstract: item.image.image_role === 'abstract',
+          image_role: item.image.image_role || 'drawing', figure_label: item.image.figure_label,
+          source_section: 'PDF-history', sort_order: item.index, display_rotation: item.rotation,
+          match_method: item.method, match_score: item.score,
+          matched_file_name: item.canonical !== item.index ? image.file_name : null,
+        })],
+      )
+    }
+    return
+  }
   // Replacement is transactional: old references stay intact if any upload fails.
   await client.query(
     `INSERT INTO cnipa.history_image_cleanup(oss_key,job_id)
@@ -136,7 +155,9 @@ export async function publishImages(
     const abstract = item.image.image_role === 'abstract'
     await client.query(
       `INSERT INTO cnipa.patent_image(patent_id,asset_id,file_name,oss_key,content_type,size,width,height,is_abstract,image_role,figure_label,source_section,sort_order,display_rotation,match_method,match_score,matched_file_name)
-      VALUES($1,$2,$3,$4,'image/png',$5,$6,$7,$8,$9,$10,'PDF-history',$11,$12,$13,$14,$15)`,
+      SELECT $1,$2,$3,$4,'image/png',$5,$6,$7,$8,$9,$10,'PDF-history',$11,$12,$13,$14,$15
+      WHERE NOT EXISTS (SELECT 1 FROM cnipa.patent_image WHERE patent_id=$1 AND asset_id=$2
+        AND image_role=$9 AND figure_label IS NOT DISTINCT FROM $10)`,
       [
         patentId,
         asset.id,
@@ -157,7 +178,7 @@ export async function publishImages(
     )
     if (abstract)
       await client.query(
-        'UPDATE cnipa.patent SET abstract_fig_key=$2 WHERE id=$1',
+        "UPDATE cnipa.patent SET abstract_fig_key=$2 WHERE id=$1 AND (nullif(abstract_fig_key,'') IS NULL OR NOT EXISTS (SELECT 1 FROM cnipa.patent_image WHERE patent_id=$1 AND is_abstract AND source_section IS DISTINCT FROM 'PDF-history'))",
         [patentId, asset.oss_key],
       )
   }

@@ -1,3 +1,10 @@
+// 使用索引查找纯数字、带国家前缀或带种类码的历史文献号。
+export function documentNumbers(publication: string) {
+  const local = publication.replace(/^CN/, '')
+  const digits = local.replace(/[ABCUY]\d?$/, '')
+  return [digits, `CN${digits}`, publication, local]
+}
+
 // CNIPA FTP omits the application checksum; Excel exports can include it.
 export function applicationKey(value: string) {
   const normalized = value

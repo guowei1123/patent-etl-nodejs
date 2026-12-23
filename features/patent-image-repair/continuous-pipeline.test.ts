@@ -4,6 +4,7 @@ import { PassThrough, Readable, Writable } from 'node:stream'
 import path from 'node:path'
 
 const state=vi.hoisted(()=>({events:[] as string[],workerStarts:[] as string[],workerEnds:0,badReply:false,cached:[] as string[],limits:0,files:new Map<string,string>(),snapshot:'',skipApplied:false,failFinalize:false,unavailable:false,missing:false,updateDelay:0,smsPresent:false,items:['CN1234567B','CN1234568B'].map(publication_number=>({publication_number,batch:'batch',image_names:['FT_1.JPG'],repair_status:''}))}))
+const controls=vi.hoisted(()=>({onDownload:undefined as undefined|(()=>void)}))
 vi.mock('node:fs',()=>({
   readFileSync:()=>{throw Object.assign(new Error('missing'),{code:'ENOENT'})},
   createReadStream:(file:string)=>Readable.from([file.endsWith('workbook-candidates.jsonl')?state.snapshot:state.files.get(file)??'']),
@@ -34,6 +35,7 @@ vi.mock('node:child_process',()=>({spawn:vi.fn((_command:string,args:string[])=>
         child.stdout.write(JSON.stringify({request_id:state.badReply?-1:item.request_id,result:{...item,...result}})+'\n')
       }
       state.events.push((network?'download:':'extract:')+n)
+      if(network) controls.onDownload?.()
       if(network && state.limits>0) {
         state.limits--
         reply({status:'rate_limited',error_code:'rate_limited',retry_after_seconds:350})
@@ -93,6 +95,62 @@ import { inspectDrawingObject, patentImageExists } from '@/lib/repair-oss-client
 import { drawingFailureDetail, startContinuousPipeline, stopTask } from './service'
 
 describe('持续下载流水线',()=>{
+  it('仅下载通过校验的 PDF，保留正文图和附图，结束后同步下载标记',async()=>{
+    const original=state.items
+    state.files.clear();state.events=[]
+    state.items=[{...original[0],image_names:['SMS_1.JPG','FT_1.JPG']},{...original[1],image_names:['SMS_1.JPG']}]
+    try {
+      const task=startContinuousPipeline({pipelineScope:'pdf-only',concurrency:1,delay:0,proxy:'',retry:false})
+      await vi.waitFor(()=>expect(task.status).toBe('completed'))
+      expect(state.events).toEqual(['download:CN1234567B','excel'])
+      const outbox=state.files.get(path.resolve('data/patent-image-repair/excel-sync.jsonl'))!
+      expect(JSON.parse(outbox.split('\n')[0]).action).toMatchObject({kind:'pdf-note',number:'CN1234567B',batch:'batch',note:'PDF已下载'})
+      expect(outbox).not.toContain('"kind":"mark"')
+      expect(task.stats?.drawing.replaced).toBe(0)
+    } finally {state.items=original;state.files.clear();state.events=[]}
+  })
+  it('下载期间停止时仍同步已校验的 PDF，不再提取和替换',async()=>{
+    const original=state.items
+    state.files.clear();state.events=[];state.items=[original[0]]
+    controls.onDownload=stopTask
+    try {
+      const task=startContinuousPipeline({concurrency:1,delay:0,proxy:'',retry:false})
+      await vi.waitFor(()=>expect(task.status).toBe('stopped'))
+      expect(state.events.slice()).toEqual(['download:CN1234567B','excel'])
+      expect(state.files.get(path.resolve('data/patent-image-repair/excel-sync.jsonl'))).toContain('PDF已下载')
+      expect(task.excelPending).toBe(0)
+    } finally {controls.onDownload=undefined;state.items=original;state.files.clear();state.events=[]}
+  })
+  it('本地修复按 Excel 下载标记优先，补记旧缓存，忽略已移走的文件',async()=>{
+    const original=state.items
+    state.files.clear();state.events=[]
+    const marked={...original[1],pdf_downloaded:true}
+    state.items=[original[0],marked,{...marked,publication_number:'CN1234569B'}]
+    state.cached=['CN1234567B.pdf','CN1234568B.pdf']
+    try {
+      const task=startContinuousPipeline({pipelineScope:'local-only',concurrency:1,delay:0,proxy:'',retry:false})
+      await vi.waitFor(()=>expect(task.status).toBe('completed'))
+      expect(state.events.filter(e=>e.startsWith('extract:'))).toEqual(['extract:CN1234568B','extract:CN1234567B'])
+      expect(state.events.some(e=>e.startsWith('download:'))).toBe(false)
+      const outbox=state.files.get(path.resolve('data/patent-image-repair/excel-sync.jsonl'))!
+      expect(outbox.match(/PDF已下载/g)).toHaveLength(1)
+      expect(task.completed).toBe(2)
+    } finally {state.items=original;state.cached=[];state.files.clear();state.events=[]}
+  })
+  it('自动模式可并行下载已移走的 PDF，先处理本地库存',async()=>{
+    const original=state.items
+    state.files.clear();state.events=[]
+    const moved={...original[1],pdf_downloaded:true}
+    state.items=[moved,original[0]]
+    state.cached=['CN1234567B.pdf']
+    try {
+      const task=startContinuousPipeline({concurrency:1,delay:0,proxy:'',retry:false})
+      await vi.waitFor(()=>expect(task.status).toBe('completed'))
+      expect(state.events).toContain('download:CN1234568B')
+      expect(state.events.indexOf('extract:CN1234568B')).toBeGreaterThan(state.events.indexOf('update-end:CN1234567B'))
+      expect(task.completed).toBe(2)
+    } finally {state.items=original;state.cached=[];state.files.clear();state.events=[]}
+  })
   it('重新检查旧前缀导致的缺图记录，不受旧 Excel 备注阻止',async()=>{
     state.files.clear();state.events=[];const original=state.items
     state.items=[Object.assign({},original[0],{storage_note:'对象存储中附图不存在'})]
@@ -387,18 +445,47 @@ describe('持续下载流水线',()=>{
       expect(history.trim().split('\n').map(line=>JSON.parse(line).status)).toEqual(['completed','completed'])
     } finally {state.updateDelay=0;state.files.clear();state.events=[]}
   })
-  it('重启时先处理新附图，再重试正文清理 HTTP 500 的专利',async()=>{
+  it('历史正文 500 确认损坏后单独记入 Excel 并立即处理同件附图',async()=>{
     state.files.clear();state.events=[]
     const original=state.items
     state.items=[{...original[0],image_names:['SMS_1.JPG','FT_1.JPG']},original[1]]
     const report=path.resolve('data/patent-image-repair/pipeline-report-sms-delete-v1.jsonl')
     state.files.set(report,JSON.stringify({...state.items[0],sms_status:'failed',drawing_status:'pending',status:'transient_failure',error:'Retryable HTTP status: 500'})+'\n')
+    const corruptKeys=['patents/batch/1234567/SMS_1.JPG']
+    vi.mocked(deleteDuplicateSms).mockResolvedValueOnce({removed:0,objects:0,corruptKeys})
     try {
       const task=startContinuousPipeline({concurrency:1,delay:0,proxy:'',retry:false})
       await vi.waitFor(()=>expect(task.status).toBe('completed'))
       expect(task.completed).toBe(2)
-      expect(state.events[0]).toBe('download:CN1234568B')
-      expect(state.events).toContain('deleteSMS:CN1234567B')
+      expect(task.failed).toBe(0)
+      expect(task.stats?.sms).toMatchObject({cleaned:0,corrupt:1,corruptObjects:1,failed:0})
+      expect(task.stats?.drawing.replaced).toBe(2)
+      expect(state.events[0]).toBe('download:CN1234567B')
+      expect(state.events).toContain('update:CN1234567B')
+      expect(state.files.get(report)).toContain('"sms_status":"corrupt_skipped"')
+      expect(state.files.get(report)).toContain(corruptKeys[0])
+      expect(state.files.get(path.resolve('data/patent-image-repair/excel-sync.jsonl'))).toContain('重名正文图损坏已跳过')
+    } finally {state.items=original;state.files.clear();state.events=[]}
+  })
+  it('仅损坏正文图单独统计，重启不重复清理，混合候选仅重试附图',async()=>{
+    state.files.clear();state.events=[]
+    const original=state.items
+    state.items=[{...original[0],image_names:['SMS_1.JPG']}]
+    vi.mocked(deleteDuplicateSms).mockClear().mockResolvedValueOnce({removed:0,objects:0,corruptKeys:['patents/batch/1234567/SMS_1.JPG']})
+    const start=()=>startContinuousPipeline({concurrency:1,delay:0,proxy:'',retry:true})
+    try {
+      const first=start()
+      await vi.waitFor(()=>expect(first.status).toBe('completed'))
+      expect(first.stats?.sms).toMatchObject({skippedOnly:1,corrupt:1,failed:0})
+      expect(first.completed+first.failed).toBe(0)
+      expect(state.events).toEqual(['excel'])
+      const again=start()
+      await vi.waitFor(()=>expect(again.status).toBe('completed'))
+      state.items=[{...original[0],image_names:['SMS_1.JPG','FT_1.JPG']}]
+      const mixed=start()
+      await vi.waitFor(()=>expect(mixed.status).toBe('completed'))
+      expect(mixed.stats?.drawing.replaced).toBe(1)
+      expect(deleteDuplicateSms).toHaveBeenCalledTimes(1)
     } finally {state.items=original;state.files.clear();state.events=[]}
   })
   it('连续三次遇到 503 后暂停，检测恢复后在原任务继续',async()=>{
@@ -457,7 +544,7 @@ describe('持续下载流水线',()=>{
     state.files.clear();state.events=[];state.failFinalize=true
     const first=startContinuousPipeline({concurrency:2,delay:0,proxy:'',retry:false})
     await vi.waitFor(()=>expect(first.status).toBe('failed'))
-    expect(first.excelPending).toBe(2)
+    expect(first.excelPending).toBe(4)
     state.events=[];state.failFinalize=false
     const resumed=startContinuousPipeline({concurrency:2,delay:0,proxy:'',retry:false})
     await vi.waitFor(()=>expect(resumed.status).toBe('completed'))

@@ -5,7 +5,7 @@ type Item = {id:string;kind:'mark'|'sms-mark'|'pdf-note'|'storage-note';number:s
 const chunks:Buffer[]=[]
 for await(const chunk of process.stdin) chunks.push(Buffer.from(chunk))
 const items=JSON.parse(Buffer.concat(chunks).toString('utf8')) as Item[]
-if(!Array.isArray(items) || items.some(item=>!item.id || !/^CN\d{7,12}[ABCUSY]\d?$/.test(item.number) || !/^[A-Za-z0-9_-]+$/.test(item.batch) || !['mark','sms-mark','pdf-note','storage-note'].includes(item.kind) || (item.kind==='pdf-note' && ![null,undefined,'Google Patents 未提供 PDF 链接'].includes(item.note)))) throw new Error('Excel 同步记录无效')
+if(!Array.isArray(items) || items.some(item=>!item.id || !/^CN\d{7,12}[ABCUSY]\d?$/.test(item.number) || !/^[A-Za-z0-9_-]+$/.test(item.batch) || !['mark','sms-mark','pdf-note','storage-note'].includes(item.kind) || (item.kind==='pdf-note' && ![null,undefined,'Google Patents 未提供 PDF 链接','PDF已下载'].includes(item.note)))) throw new Error('Excel 同步记录无效')
 const marks=items.filter(item=>item.kind==='mark')
 const smsMarks=items.filter(item=>item.kind==='sms-mark')
 const notes=items.filter(item=>item.kind==='pdf-note')

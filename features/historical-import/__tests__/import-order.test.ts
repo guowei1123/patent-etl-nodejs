@@ -1,7 +1,8 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import type pg from 'pg'
 import { createHash } from 'node:crypto'
-import { mkdir, writeFile, readFile } from 'node:fs/promises'
+import { mkdtemp, writeFile, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import sharp from 'sharp'
 import { publishRecord } from '../publish'
@@ -11,10 +12,7 @@ import type { PdfManifest } from '../pdf/historical-pdf'
 const publication = 'CN1577321B'
 let pdfManifest: string
 beforeAll(async () => {
-  const directory = path.resolve(
-    'data/historical-import/validation/import-order',
-  )
-  await mkdir(directory, { recursive: true })
+  const directory = await mkdtemp(path.join(tmpdir(),'history-order-'))
   const content = await sharp({
     create: { width: 40, height: 40, channels: 3, background: 'white' },
   })
@@ -172,8 +170,6 @@ const orders = [
   ['metadata', 'images', 'text'],
   ['text', 'metadata', 'images'],
   ['text', 'images', 'metadata'],
-  ['images', 'metadata', 'text'],
-  ['images', 'text', 'metadata'],
 ] as const
 
 describe('三类数据任意顺序补齐', () => {
@@ -186,7 +182,17 @@ describe('三类数据任意顺序补齐', () => {
     manifest.announcement_batch = 'CN-PA-TXTS-10-B-20080101'
     const file = path.join(path.dirname(pdfManifest), 'dated-manifest.json')
     await writeFile(file, JSON.stringify(manifest))
-    await publishRecord(db.pool, {...source('images'),pdfManifest:file}, configSchema.parse({stage:'images',columns:{},pdfPath:'input.zip'}), 'dated-image', upload)
+    const imageRecord = {...source('images'),pdfManifest:file,imageTargetId:textFirst?'stable-id':null}
+    await publishRecord(db.pool, imageRecord, configSchema.parse({stage:'images',columns:{},pdfPath:'input.zip'}), 'dated-image', upload)
+    if (!textFirst) {
+      expect(imageRecord.pendingMapping).toBe(true)
+      expect(db.inserts).toBe(0)
+      expect(db.links).toHaveLength(0)
+      expect(db.query.mock.calls.some(([sql])=>sql.includes('FROM cnipa.patent '))).toBe(false)
+      expect(db.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO cnipa.history_pending_image'))).toHaveLength(2)
+      expect(upload).toHaveBeenCalledTimes(1)
+      return
+    }
     expect(db.patent?.pub_date).toBe('2008-01-01')
     expect(db.patent?.batch_id).toBe('CN-PA-TXTS-10-B-20080101')
     expect(db.batches.has('CN-PA-TXTS-10-B-20080101')).toBe(true)

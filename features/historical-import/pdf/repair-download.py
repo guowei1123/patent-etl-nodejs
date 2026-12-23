@@ -224,7 +224,7 @@ def prepare_item(item, args, root, downloads, downloader, reader):
         target = downloads / (number + '.pdf')
         timings['cached_pdf'] = target.exists()
         if not target.exists():
-            if args.local_only:
+            if args.local_only or item.get('require_local'):
                 result['error_code'] = 'local_pdf_missing'
                 raise FileNotFoundError('本地 PDF 已移走，等待下次下载')
             if not downloader.download_patent(number, str(downloads)):
@@ -246,6 +246,7 @@ def prepare_item(item, args, root, downloads, downloader, reader):
                 if actual != number:
                     raise ValueError(f'PDF 首页公开号不匹配或无法识别: {actual}')
         timings['verify_ms'] = round((time.perf_counter() - started) * 1000)
+        result['pdf_verified'] = True
         if args.pdf_only:
             result.update(status='pdf_ready', pdf=str(target), pdf_hash=hashlib.sha256(content).hexdigest(), repair_revision=REPAIR_REVISION)
             result['timings'] = timings
@@ -318,13 +319,11 @@ def main():
     downloads.mkdir(parents=True, exist_ok=True)
     report_path = root / 'report.jsonl'
     processed = set()
-    previous = {}
     notes = {}
     if not args.worker and not args.single_stdin and report_path.exists():
         with report_path.open(encoding='utf-8') as report:
             for line in report:
                 record = json.loads(line)
-                previous[(record.get('publication_number'), record.get('batch'))] = record
                 reusable = (record.get('status') == 'ready' and record.get('repair_revision') == REPAIR_REVISION
                             and record.get('pdf') == str(downloads / (record['publication_number'] + '.pdf'))
                             and (downloads / (record['publication_number'] + '.pdf')).is_file())
@@ -354,14 +353,12 @@ def main():
             result = prepare_item(item, args, root, downloads, downloader, reader)
             if result['status'] in ('pdf_ready', 'ready'):
                 processed.add(number)
-                if result['status'] == 'ready':
-                    prior = previous.get((number, item['batch']), {})
-                    if prior.get('error_code') == 'no_pdf_link' or prior.get('error') in (NO_PDF_ERROR, f'Could not find a verified PDF download link for patent {number}'):
-                        notes[(number, item['batch'])] = None
             else:
                 if result.get('error_code') == 'no_pdf_link':
                     notes[(number, item['batch'])] = 'no_pdf_link'
                 failed = True
+            if result.get('pdf_verified'):
+                notes[(number, item['batch'])] = 'downloaded'
             report.write(json.dumps(result, ensure_ascii=False) + '\n')
             report.flush()
             print(json.dumps(result, ensure_ascii=False), flush=True)
@@ -376,7 +373,7 @@ def main():
             spec = importlib.util.spec_from_file_location('repair_finalize', Path(__file__).with_name('repair-finalize.py'))
             finalizer = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(finalizer)
-            finalizer.update_workbook(set(), {key: finalizer.NO_PDF if value else None for key, value in notes.items()})
+            finalizer.update_workbook(set(), {key: finalizer.NO_PDF if value == 'no_pdf_link' else finalizer.PDF_DOWNLOADED for key, value in notes.items()})
             print(json.dumps({'status': 'notes_updated', 'count': len(notes)}, ensure_ascii=False), flush=True)
         except Exception as error:
             print(json.dumps({'status': 'notes_failed', 'error': f'Excel 下载备注未写入：{error}；下载记录已保留'}, ensure_ascii=False), flush=True)

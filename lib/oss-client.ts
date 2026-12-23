@@ -62,7 +62,7 @@ function getBucketName(): string {
 // Keep the region cache for repeated signed HEADs. The SDK's statObject retry
 // wrapper drops the x-minio-error-desc header on HTTP 500.
 const signingClients=new Map<string,ReturnType<typeof createMinioClient>>()
-export async function repairMinioRequest(key:string,method:'HEAD'|'DELETE'|'GET') {
+export async function repairMinioRequest(key:string,method:'HEAD'|'GET') {
   if(!isMinioStorage() || !isOssConfigured()) throw new Error('MinIO 未配置')
   const endpoint=minioEndpointForKey(key)
   if(!signingClients.has(endpoint)) signingClients.set(endpoint,createMinioClient(key))
@@ -72,10 +72,35 @@ export async function repairMinioRequest(key:string,method:'HEAD'|'DELETE'|'GET'
   try {
     return await fetch(url,{method,signal,redirect:'error',cache:'no-store'})
   } catch(error) {
-    if(signal.aborted) throw new Error(({HEAD:'对象存储检查超时',DELETE:'对象存储删除超时',GET:'对象存储回读超时'})[method])
+    if(signal.aborted) throw new Error(method==='HEAD'?'对象存储检查超时':'对象存储回读超时')
     const code=(error as {cause?:{code?:string}}).cause?.code
     throw new Error('对象存储连接失败'+(code?' '+code:''))
   }
+}
+
+// Only trust the drive reported by the running, authenticated server. Never
+// derive a delete target from the historical import directory alone.
+export async function localRepairDrive(key:string) {
+  if(!isMinioStorage() || !isOssConfigured()) throw new Error('本地 MinIO 未配置')
+  const raw=minioEndpointForKey(key)
+  const url=new URL(raw.includes('://')?raw:'http://'+raw)
+  if(!['127.0.0.1','localhost','[::1]'].includes(url.hostname) || url.username || url.password)
+    throw new Error('仅允许本机 MinIO 直接清理损坏附图')
+  const bucket=getBucketName()
+  const client=await createMinioClient(key)
+  const info=await withTimeout((async()=>{
+    const response=await client.makeRequestAsync({
+      method:'GET',bucketName:'minio',objectName:'admin/v3/info',
+    },'',[200],process.env.MINIO_REGION||'us-east-1')
+    return JSON.parse((await streamToBuffer(response)).toString('utf8'))
+  })(),15000,'MinIO 数据盘核验超时')
+  const drives=info.servers?.[0]?.drives
+  if(info.servers?.length!==1 || drives?.length!==1 || !info.deploymentID || !drives[0].endpoint)
+    throw new Error('无法确认 MinIO 为单机单盘，禁止直接清理')
+  const versioning=await withTimeout(client.getBucketVersioning(bucket),15000,'MinIO 版本设置核验超时')
+  if(versioning?.Status || (typeof versioning==='string' && versioning!==''))
+    throw new Error('版本控制桶禁止直接清理损坏附图')
+  return {root:String(drives[0].endpoint),deploymentId:String(info.deploymentID),bucket}
 }
 
 export type ImageStorageOptions = { originalPath?: boolean }

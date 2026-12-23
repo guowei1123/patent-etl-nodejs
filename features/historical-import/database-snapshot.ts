@@ -3,10 +3,10 @@ import { appendFile, writeFile } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import path from 'node:path'
 import type { ImportConfig, ImportRecord } from './model.ts'
-import { applicationKey } from './identity.ts'
+import { applicationKey, documentNumbers } from './identity.ts'
 import { parseJsonLines } from './json-lines.ts'
 
-// Lookup in bounded chunks by complete publication number; do not load the patent table into memory.
+// 附图任务只做一次主表匹配，匹配结果写进可恢复清单。正文仍按小批读取。
 export async function snapshotRequested(
   pool: pg.Pool,
   directory: string,
@@ -25,6 +25,7 @@ export async function snapshotRequested(
   ) as AsyncIterable<string>
   let chunk: string[] = []
   let checked = 0
+  const images = config.stage === 'images'
   async function flush() {
     await checkCancelled()
     if (!chunk.length) return
@@ -32,16 +33,13 @@ export async function snapshotRequested(
       `SELECT p.id,
       'CN' || regexp_replace(regexp_replace(upper(p.doc_number),'^CN',''),'[ABCUY][0-9]?$','') || p.kind AS publication,
       COALESCE(p.app_number,'') AS application,
-      p.kind,COALESCE(p.pub_date,'') AS date,COALESCE(p.title,'') AS title,COALESCE(p.abstract,'') AS abstract,
+      p.kind,COALESCE(p.pub_date,'') AS date,COALESCE(p.title,'') AS title,${images ? "''" : "COALESCE(p.abstract,'')"} AS abstract,
       COALESCE(p.grant_number,'') AS grant,COALESCE(p.grant_date,'')::text AS "grantDate"
       FROM cnipa.patent p WHERE p.kind ~ '^[ABCUY][0-9]?$'
       AND p.doc_number=ANY($1::text[])
       AND COALESCE(p.pub_country,'CN')='CN'`,
       [
-        chunk.flatMap((number) => {
-          const digits = number.replace(/^CN/, '').replace(/[ABCUY]\d?$/, '')
-          return [digits, `CN${digits}`, number]
-        }),
+        chunk.flatMap((pub) => images ? documentNumbers(pub) : documentNumbers(pub).slice(0, 3)),
       ],
     )
     const rows = new Map<string, Array<ImportRecord & { id: string }>>()
@@ -51,6 +49,11 @@ export async function snapshotRequested(
     const recordLines: string[] = []
     const errorLines: string[] = []
     for (const publication of chunk) {
+      if (recordLines.length >= 500) {
+        await appendFile(target, recordLines.join('\n') + '\n')
+        recordLines.length = 0
+        await checkCancelled()
+      }
       const matches = rows.get(publication) || []
       if (matches.length > 1) {
         errorLines.push(
@@ -70,6 +73,7 @@ export async function snapshotRequested(
       recordLines.push(
         JSON.stringify({
           ...row,
+          ...(images ? { imageTargetId: row?.id ?? null } : {}),
           publication,
           kind: publication.match(/[ABCUY]\d?$/)![0],
           application,
@@ -99,7 +103,8 @@ export async function snapshotRequested(
   }
   for await (const publication of requested) {
     chunk.push(publication)
-    if (chunk.length >= 250) await flush()
+    if (!images && chunk.length >= 250) await flush()
+    if (images && chunk.length % 5000 === 0) await checkCancelled()
   }
   await flush()
 }

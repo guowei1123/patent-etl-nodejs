@@ -4,7 +4,8 @@ import type pg from 'pg'
 
 type Note = {number:string;batch:string;note?:string|null}
 export async function finalizeRepairs(pool: pg.Pool, publications?: string[], options?:{expected?:{number:string;batch:string}[];notes?:Note[];storageNotes?:Note[];smsMarks?:Note[]}) {
-  const records = await pool.query<{number:string; batch:string; pdf_hash:string}>(`
+  // Download notes alone never authorize completion or deletion of a local PDF.
+  const records = publications?.length===0 ? {rows:[]} : await pool.query<{number:string; batch:string; pdf_hash:string}>(`
     SELECT b.publication_number AS number, p.batch_id AS batch, b.pdf_hash
     FROM cnipa.pdf_image_repair_backup b
     JOIN cnipa.patent p ON p.id=b.patent_id

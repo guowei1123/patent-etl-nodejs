@@ -81,6 +81,8 @@ export interface ImportRecord {
   source: string
   pdfManifest?: string
   metadataPending?: boolean
+  pendingMapping?: boolean
+  imageTargetId?: string | null
   status: 'ready' | 'blocked'
   reasons: string[]
 }
@@ -89,6 +91,7 @@ export interface JobSummary {
   ready: number
   blocked: number
   imported: number
+  pendingMapping?: number
   skipped: number
   failed: number
   removedApplications: number

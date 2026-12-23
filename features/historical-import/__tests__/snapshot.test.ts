@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
@@ -9,9 +9,20 @@ import { configSchema } from '../model'
 import { applicationKey } from '../identity'
 
 describe('分批关联数据库', () => {
+  it('同月附图仅匹配一次，部分命中时保存 UUID 或明确的空值', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'image-map-'))
+    const numbers = Array.from({length: 501}, (_, i) => `CN${1000000+i}B`)
+    await writeFile(path.join(directory,'requested.jsonl'),numbers.map(n=>JSON.stringify(n)).join('\n'))
+    const query = vi.fn(async () => ({rows:[{publication:numbers[0],id:'local-id'}]}))
+    await snapshotRequested({query} as unknown as pg.Pool,directory,
+      configSchema.parse({stage:'images',columns:{},pdfPath:'month.zip'}))
+    expect(query).toHaveBeenCalledTimes(1)
+    const rows = (await readFile(path.join(directory,'database-records.jsonl'),'utf8')).trim().split('\n')
+    expect(JSON.parse(rows[0]).imageTargetId).toBe('local-id')
+    expect(JSON.parse(rows[500]).imageTargetId).toBeNull()
+  })
   it('每 250 项关联数据库，未命中的公开号生成待补齐候选', async () => {
-    const directory = path.resolve('data/historical-import/validation/snapshot')
-    await mkdir(directory, { recursive: true })
+    const directory = await mkdtemp(path.join(tmpdir(),'history-snapshot-'))
     const numbers = Array.from(
       { length: 251 },
       (_, index) => `CN${1000000 + index}B`,
@@ -109,10 +120,7 @@ describe('分批关联数据库', () => {
   })
 
   it('重复公开号不当成新文献创建，保留异常报告', async () => {
-    const directory = path.resolve(
-      'data/historical-import/validation/snapshot-conflict',
-    )
-    await mkdir(directory, { recursive: true })
+    const directory = await mkdtemp(path.join(tmpdir(),'history-conflict-'))
     await writeFile(
       path.join(directory, 'requested.jsonl'),
       JSON.stringify('CN1577321B'),

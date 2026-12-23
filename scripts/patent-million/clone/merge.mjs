@@ -20,7 +20,11 @@ const publication = (alias) =>
 const application = (alias) =>
   `regexp_replace(regexp_replace(upper(btrim(${alias}.app_number)), '^(CN|ZL)', ''), '[.[:space:]]', '', 'g')`
 
-export async function merge(db, staging, apply) {
+export async function merge(db, staging, apply, progress = { step: console.log, log: console.log }) {
+  let prefix = apply ? '正式合并' : '合并预检（不写入）'
+  const step = label => progress.step(prefix + ' | ' + label)
+  const fmt = n => n.toLocaleString('zh-CN')
+  step('核对表结构和数据库锁')
   async function columns(table) {
     return (
       await db.query(
@@ -36,6 +40,7 @@ export async function merge(db, staging, apply) {
     tail = '',
     expression = (name) => 's.' + quote(name),
   ) {
+    step('写入 ' + table + '（尚未提交）')
     const names = (await columns(table)).map((column) => column.column_name)
     if (!names.length) throw Error(`暂存表缺失 ${table}`)
     const result = await db.query(
@@ -43,7 +48,7 @@ export async function merge(db, staging, apply) {
      SELECT ${names.map(expression).join(', ')}
      FROM ${staging}.${quote(table)} s ${tail} ${table === 'patent_image' ? '' : 'ON CONFLICT DO NOTHING'}`,
     )
-    console.log(table, result.rowCount)
+    progress.log(table + ' 本次插入 ' + fmt(result.rowCount) + ' 行，尚未提交')
   }
 
   try {
@@ -93,6 +98,7 @@ export async function merge(db, staging, apply) {
       ${relations.map((name) => 'cnipa.' + name).join(', ')}
       IN SHARE ROW EXCLUSIVE MODE`)
     }
+    step('生成专利匹配键、去重索引及 UUID 映射')
     await db.query(`
     CREATE TEMP TABLE migration_keys AS
     SELECT id, target, kind, pub, batch_id,
@@ -125,6 +131,7 @@ export async function merge(db, staging, apply) {
     CREATE UNIQUE INDEX ON migration_map (new_id);
     ANALYZE migration_map;
   `)
+    step('统计新增、已存在及跳过数量')
     const {
       rows: [totals],
     } = await db.query(`SELECT
@@ -132,6 +139,9 @@ export async function merge(db, staging, apply) {
     (SELECT count(*) FROM migration_map WHERE NOT is_new)::int AS existing_patents,
     (SELECT count(*) FROM migration_omit WHERE NOT target)::int AS skip_incoming_applications,
     (SELECT count(*) FROM migration_omit WHERE target)::int AS delete_existing_applications`)
+    const total = totals.insert_patents + totals.existing_patents
+    progress.log('本次计划 ' + fmt(total) + ' 件，新增 ' + fmt(totals.insert_patents) +
+      '，匹配已有 ' + fmt(totals.existing_patents) + '，跳过申请 ' + fmt(totals.skip_incoming_applications))
     console.log(
       '预计新增',
       totals.insert_patents,
@@ -164,7 +174,14 @@ export async function merge(db, staging, apply) {
         return
       }
       let lastId = checkpoint?.last_id ?? null
+      let committed = lastId ? (await db.query(
+        'SELECT count(*)::int n FROM migration_map WHERE old_id <= $1::uuid', [lastId],
+      )).rows[0].n : 0
+      const summary = () => '专利及关联已提交 ' + fmt(committed) + '/' + fmt(total) +
+        ' 件' + (total ? '（' + (100*committed/total).toFixed(2) + '%）' : '')
+      progress.log((lastId ? '恢复断点 | ' : '') + summary())
       for (const table of ['patent', ...relations]) {
+        step('检查或创建暂存索引 ' + table)
         const field = table === 'patent' ? 'id' : 'patent_id'
         await db.query(
           `CREATE INDEX IF NOT EXISTS ${table}_merge_lookup ON ${staging}.${table} (${field})`,
@@ -191,6 +208,7 @@ export async function merge(db, staging, apply) {
       })
       {
         await copy('image_asset', 'cnipa')
+        step('核对图片路径、内容哈希及资产 UUID')
         await db.query(`CREATE TEMP TABLE migration_assets AS
       SELECT s.id AS old_id, t.id AS new_id, t.oss_key
       FROM ${staging}.image_asset s LEFT JOIN cnipa.image_asset t USING(oss_key,content_hash);
@@ -200,8 +218,13 @@ export async function merge(db, staging, apply) {
         if (conflict.rowCount)
           throw Error('图片资产路径与内容哈希不匹配或资产 ID 冲突，请核对后重试')
       }
+      step('提交批次和图片资产')
       await db.query('COMMIT')
+      progress.log('批次和图片资产已提交')
       while (true) {
+        progress.checkPause?.()
+        prefix = summary()
+        step('选取下一批')
         await db.query('BEGIN')
         const {
           rows: [chunk],
@@ -218,12 +241,14 @@ export async function merge(db, staging, apply) {
           await db.query('ROLLBACK')
           break
         }
+        prefix = summary() + ' | 本批第 ' + fmt(committed + 1) + '–' + fmt(committed + chunk.count) + ' 件'
         await db.query('ANALYZE migration_map')
         await copy(
           'patent',
           'cnipa',
           'JOIN migration_map m ON m.old_id=s.id AND m.is_new',
         )
+        step('核对主表并补全已有专利字段')
         const missing = await db.query(
           'SELECT 1 FROM migration_map m LEFT JOIN cnipa.patent p ON p.id=m.new_id WHERE p.id IS NULL LIMIT 1',
         )
@@ -302,6 +327,7 @@ export async function merge(db, staging, apply) {
                     : 's.' + quote(name),
           )
           if (table === 'patent_image') {
+            step('补齐摘要图关联')
             await db.query(`UPDATE cnipa.patent p SET abstract_fig_key=q.oss_key
               FROM (
                 SELECT DISTINCT ON (m.new_id) m.new_id, a.oss_key
@@ -313,6 +339,7 @@ export async function merge(db, staging, apply) {
               ) q WHERE p.id=q.new_id AND nullif(btrim(p.abstract_fig_key),'') IS NULL`)
           }
         }
+        step('保存断点并提交本批，请勿关闭窗口')
         lastId = chunk.last
         await db.query(
           `INSERT INTO ${staging}.merge_checkpoint(singleton,last_id)
@@ -320,14 +347,18 @@ export async function merge(db, staging, apply) {
           [lastId],
         )
         await db.query('COMMIT')
-        console.log('已提交专利及关联记录', chunk.count, lastId)
+        committed += chunk.count
+        progress.log(summary() + ' | 断点 ' + lastId)
       }
+      prefix = '收尾（尚未完成）'
+      step('复核授权专利')
       await db.query('BEGIN')
       await db.query(`CREATE TEMP TABLE verified_grants ON COMMIT DROP AS
       SELECT DISTINCT CASE WHEN length(app) IN (9,13) THEN left(app,-1) ELSE app END AS app
       FROM (SELECT ${application('p')} AS app FROM cnipa.patent p
         WHERE upper(p.kind) LIKE 'B%' AND coalesce(nullif(upper(p.pub_country),''),'CN')='CN') g
       WHERE app ~ '^([0-9]{8}|[0-9]{12})([0-9X])?$'`)
+      step('清理已有授权的申请记录')
       const removed =
         await db.query(`DELETE FROM cnipa.patent p USING migration_omit o, verified_grants g
       WHERE o.target AND p.id=o.id AND o.app=g.app AND upper(p.kind) LIKE 'A%'
@@ -336,6 +367,7 @@ export async function merge(db, staging, apply) {
                ELSE ${application('p')} END=o.app`)
       if (removed.rowCount !== totals.delete_existing_applications)
         throw Error('申请去重数量与核对结果不符')
+      step('汇总各批次专利数量')
       await db.query(`UPDATE public.sync_batches b
       SET imported_patents=q.n,total_patents=q.n
       FROM (
@@ -349,8 +381,9 @@ export async function merge(db, staging, apply) {
       VALUES(true,$1,true) ON CONFLICT(singleton) DO UPDATE SET completed=true`,
         [lastId],
       )
+      step('提交清理结果和完成标记')
       await db.query('COMMIT')
-      console.log('公司库合并已提交')
+      progress.log('公司库合并已提交')
     } else {
       await db.query('ROLLBACK')
     }

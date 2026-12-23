@@ -443,7 +443,7 @@ export default function HistoricalImportPage() {
             <FieldLegend>数据来源</FieldLegend>
             <FieldDescription>
               {config.stage === 'images'
-                ? '目标 PDF 先解压，再提取摘要附图和说明书附图。压缩包检查最多展示 10 项样例。'
+                ? '按完整公开号一次匹配本批专利。未匹配的附图先暂存，主表到位后再关联。'
                 : config.stage === 'text'
                   ? '同一份 Parquet 可同时导入说明书和权利要求。按完整公开号建立或更新记录。'
                   : '路径指运行本工作台的服务器本机路径。目录中的文件会递归读取，Excel 默认使用第一个工作表。'}
@@ -841,6 +841,7 @@ export default function HistoricalImportPage() {
                       ['可导入', job.summary.ready],
                       ['待补齐', job.summary.blocked],
                       ['已导入', job.summary.imported],
+                      ['附图待关联', job.summary.pendingMapping ?? 0],
                       ['已跳过', job.summary.skipped],
                       ['入库失败', job.summary.failed],
                       ['已清理申请记录', job.summary.removedApplications],
@@ -927,7 +928,7 @@ export default function HistoricalImportPage() {
                         </TableCell>
                         <TableCell className="max-w-96">
                           <span className="break-words">
-                            {record.status === 'ready'
+                            {record.pendingMapping ? '附图已暂存，待关联专利' : record.status === 'ready'
                               ? record.metadataPending
                                 ? '可导入 · 基础信息待补齐'
                                 : '可导入'

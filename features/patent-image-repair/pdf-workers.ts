@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 import type { PipelineItem } from './stage-status'
 
-type Request = PipelineItem & {verified_pdf_hash?:string}
+type Request = PipelineItem & {verified_pdf_hash?:string;require_local?:boolean}
 type Result = {publication_number:string;batch:string;status:string}
 
 /** The caller limits simultaneous leases. A process handles one request at a time. */

@@ -216,7 +216,7 @@ try {
       phase = '提取来源公开号'
       await runPreparation(true)
       phase = '匹配数据库公开号'
-      job.message = '正在按完整公开号分批匹配已有记录，准备待补齐文献…'
+      job.message = job.config.stage === 'images' ? '正在一次性匹配本批专利主表，未命中附图将暂存…' : '正在按完整公开号分批匹配已有记录，准备待补齐文献…'
       if (job.config.stage === 'text' || job.streamImages)
         job.preparationProgress = { phase: 'match', completed: 0, total: requestedTotal }
       await saveJob(job)
@@ -335,7 +335,9 @@ try {
       try {
         if (bulkError) throw bulkError
         const result = bulkResult || (await individual(record))
-        if (result.skipped) job.summary.skipped++
+        if (record.pendingMapping)
+          job.summary.pendingMapping = (job.summary.pendingMapping || 0) + 1
+        else if (result.skipped) job.summary.skipped++
         else job.summary.imported++
         job.summary.removedApplications += result.removed
       } catch (error) {
@@ -364,6 +366,7 @@ try {
       publication: record.publication,
       status: record.status,
       metadataPending: !!record.metadataPending,
+      pendingMapping: !!record.pendingMapping,
       reasons: record.reasons,
     })
     if (job.streamImages) {
@@ -387,6 +390,8 @@ try {
   job.message =
     job.mode === 'preview'
       ? '预览完成，请检查待补齐项及来源错误报告。'
+      : job.summary.pendingMapping
+        ? `导入结束，${job.summary.pendingMapping} 件文献的附图已暂存。请在专利主表到位后运行附图关联工具。`
       : '导入结束，已保存本阶段数据；基础信息待补齐记录可在后续任务补入，校验异常记录未写入。'
 } catch (error) {
   const cancelled =

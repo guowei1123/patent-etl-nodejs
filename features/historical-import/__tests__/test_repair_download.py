@@ -160,6 +160,7 @@ class RepairDownloadTests(unittest.TestCase):
         extract.assert_not_called()
         result = json.loads(stdout.getvalue())
         self.assertEqual(result['status'], 'pdf_ready')
+        self.assertTrue(result['pdf_verified'])
         self.assertNotIn('manifest', result)
 
     def test_batch_prioritizes_but_does_not_replace_application_versions(self):

@@ -28,6 +28,13 @@ describe('附图修复接口',()=>{
     expect(r.status).toBe(403)
     expect(service.startTask).not.toHaveBeenCalled()
   })
+  it.each(['pdf-only','local-only','combined'])('传递批量任务处理方式 %s',async pipelineScope=>{
+    service.startTask.mockReturnValue({status:'running'})
+    const body={mode:'download',pipelineScope,limit:0,delay:3,proxy:'',retry:false,concurrency:2}
+    const r=await POST(new NextRequest('http://localhost:3000/api/patent-image-repair',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}))
+    expect(r.status).toBe(200)
+    expect(service.startTask).toHaveBeenCalledWith(body)
+  })
   it('允许附图修复并发数量超过四',async()=>{
     service.startTask.mockReturnValue({status:'running'})
     const body={mode:'download',limit:0,delay:3,proxy:'',retry:false,concurrency:5}

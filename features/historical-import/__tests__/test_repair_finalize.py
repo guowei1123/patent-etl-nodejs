@@ -22,6 +22,25 @@ def workbook_xml():
 
 
 class FinalizeTests(unittest.TestCase):
+    def test_verified_download_is_independent_and_survives_repair(self):
+        key = ('CN222254999U', 'batch-a')
+        data = workbook_xml()
+        for note in (module.NO_PDF, module.PDF_DOWNLOADED, module.PDF_DOWNLOADED):
+            target = io.BytesIO()
+            module.rewrite_sheet(io.BytesIO(data), target, set(), {key: note})
+            data = target.getvalue()
+        rows = list(module.iter_candidate_rows(io.BytesIO(data)))
+        self.assertTrue(rows[0]['pdf_downloaded'])
+        self.assertEqual(rows[0]['repair_status'], '')
+        self.assertNotIn('pdf_downloaded', rows[1])
+        self.assertNotIn(module.NO_PDF.encode(), data)
+        self.assertEqual(data.count(module.PDF_DOWNLOADED.encode()), 1)
+        target = io.BytesIO()
+        module.rewrite_sheet(io.BytesIO(data), target, {key})
+        row = next(module.iter_candidate_rows(io.BytesIO(target.getvalue())))
+        self.assertEqual(row['repair_status'], module.MARK)
+        self.assertTrue(row['pdf_downloaded'])
+
     def test_does_not_touch_pdf_when_excel_update_fails(self):
         items = [{'number': 'CN1234567B', 'batch': 'batch', 'pdf_hash': '0' * 64}]
         with patch.object(module, 'update_workbook', side_effect=ValueError('Excel 无法写入')):
@@ -72,6 +91,20 @@ class FinalizeTests(unittest.TestCase):
         self.assertEqual(row['storage_note'], '')
         self.assertIn(b'autoFilter ref="A1:H3"', again.getvalue())
         self.assertNotIn(b'r="H3"', again.getvalue())
+
+    def test_corrupt_sms_status_and_drawing_success_are_independent(self):
+        target = io.BytesIO()
+        key = ('CN222254999U', 'batch-a')
+        marks = {key: module.SMS_CORRUPT}
+        module.rewrite_sheet(io.BytesIO(workbook_xml()), target, set(), sms_marks=marks)
+        row = next(module.iter_candidate_rows(io.BytesIO(target.getvalue())))
+        self.assertEqual(row['sms_cleanup_status'], module.SMS_CORRUPT)
+        self.assertEqual(row['repair_status'], '')
+        again = io.BytesIO()
+        module.rewrite_sheet(io.BytesIO(target.getvalue()), again, {key}, sms_marks=marks)
+        row = next(module.iter_candidate_rows(io.BytesIO(again.getvalue())))
+        self.assertEqual(row['sms_cleanup_status'], module.SMS_CORRUPT)
+        self.assertEqual(row['repair_status'], module.MARK)
 
     def test_preserves_unrelated_column_h(self):
         xml = workbook_xml().replace(b'</row><row r="2">', cell('H1', '用户备注').encode() + b'</row><row r="2">')
@@ -141,7 +174,7 @@ class FinalizeTests(unittest.TestCase):
         ]
         with patch.object(Path, 'open', mock_open(read_data='\n'.join(map(json.dumps, records)))):
             notes = module.notes_from_report(Path('unused'))
-        self.assertEqual(notes, {('CN221220117U', 'b'): module.UNVERIFIED_PDF, ('CN222254999U', 'b'): None})
+        self.assertEqual(notes, {('CN221220117U', 'b'): module.UNVERIFIED_PDF, ('CN222254999U', 'b'): module.PDF_DOWNLOADED})
 
 
 if __name__ == '__main__':

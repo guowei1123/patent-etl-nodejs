@@ -1259,7 +1259,7 @@ export async function insertPatents(
          grant_number = EXCLUDED.grant_number,
          grant_date = EXCLUDED.grant_date,
          lang = EXCLUDED.lang,
-         abstract_fig_key = EXCLUDED.abstract_fig_key,
+         abstract_fig_key = COALESCE(NULLIF(EXCLUDED.abstract_fig_key,''),cnipa.patent.abstract_fig_key),
          batch_id = EXCLUDED.batch_id,
          source_file = EXCLUDED.source_file,
          claim_count = EXCLUDED.claim_count,
@@ -1291,8 +1291,12 @@ export async function insertPatents(
         'cnipa.patent_examiner',
         'cnipa.patent_assignee',
         'cnipa.patent_claim',
-        'cnipa.patent_image',
       ]
+      await client.query(
+        `DELETE FROM cnipa.patent_image WHERE patent_id = ANY($1::uuid[])
+         AND COALESCE(source_section,'') NOT IN ('PDF-history','PDF-repair')`,
+        [updatedPatentIds],
+      )
       for (const table of childTables) {
         await client.query(
           `DELETE FROM ${table} WHERE patent_id = ANY($1::uuid[])`,
@@ -1465,6 +1469,18 @@ export async function insertPatents(
       uniqueRows(claimRows),
     )
     const assetIdsByOssKey = await upsertImageAssets(client, imageAssetRows)
+    const retained = new Set<string>()
+    if (updatedPatentIds.length && imageRows.length) {
+      const saved = await client.query(
+        `SELECT i.patent_id,i.image_role,i.figure_label,a.content_hash
+         FROM cnipa.patent_image i JOIN cnipa.image_asset a ON a.id=i.asset_id
+         WHERE i.patent_id=ANY($1::uuid[]) AND i.source_section IN ('PDF-history','PDF-repair')`,
+        [updatedPatentIds],
+      )
+      for (const row of saved.rows)
+        retained.add(JSON.stringify([row.patent_id,row.image_role,row.figure_label,row.content_hash]))
+    }
+    const incomingHashes = new Map(imageAssetRows.map(row => [row[0],row[1]]))
     const patentImageRows = imageRows
       .map(
         ([
@@ -1485,6 +1501,8 @@ export async function insertPatents(
           matchedFileName,
         ]) => {
           const assetId = assetIdsByOssKey.get(String(ossKey))
+          if (retained.has(JSON.stringify([patentId,imageRole,figureLabel,incomingHashes.get(ossKey)])))
+            return null
           return assetId
             ? [
                 patentId,

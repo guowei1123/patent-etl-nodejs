@@ -301,7 +301,7 @@ describe('insertPatents import result', () => {
   it('stores patent images and refreshes abstract figure on upsert', async () => {
     const client = createClient((sql, params = []) => {
       if (sql.includes('INSERT INTO cnipa.patent (')) {
-        expect(sql).toContain('abstract_fig_key = EXCLUDED.abstract_fig_key')
+        expect(sql).toContain("COALESCE(NULLIF(EXCLUDED.abstract_fig_key,''),cnipa.patent.abstract_fig_key)")
         expect(params[14]).toBe('100001.jpg')
         return {
           rows: [
@@ -350,7 +350,7 @@ describe('insertPatents import result', () => {
 
     expect(result.insertedCount).toBe(1)
     expect(client.query).toHaveBeenCalledWith(
-      'DELETE FROM cnipa.patent_image WHERE patent_id = ANY($1::uuid[])',
+      expect.stringContaining("NOT IN ('PDF-history','PDF-repair')"),
       [['patent-id-1']],
     )
     expect(client.query).toHaveBeenCalledWith(

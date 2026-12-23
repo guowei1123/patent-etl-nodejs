@@ -2,7 +2,9 @@ import { createRepairPool } from '../../../lib/repair-db.ts'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
-import { isOssConfigured, putPatentImage, readUploadedDrawing, inspectDrawingObject, deleteCorruptDrawing } from '../../../lib/repair-oss-client.ts'
+import { isOssConfigured, putPatentImage, readUploadedDrawing, inspectDrawingObject } from '../../../lib/repair-oss-client.ts'
+import { localRepairDrive } from '../../../lib/oss-client.ts'
+import { deleteLocalCorruptDrawing } from '../../patent-image-repair/local-drawing.ts'
 import { pendingDrawing, replaceCorruptDrawing } from '../../patent-image-repair/corrupt-drawing.ts'
 import { parsePublicationNumber, readVerifiedImage, validateManifest, type PdfManifest } from './historical-pdf.ts'
 import { finalizeRepairs } from './repair-finalize.ts'
@@ -146,6 +148,7 @@ async function main() {
         if (existingAsset.rowCount!==1 || existingAsset.rows[0].id!==plan.old.asset_id) throw new Error(`目标图片 ${path.posix.basename(plan.key)} 的资产记录不一致`)
       }
       const ids: string[] = []
+      let drive:Awaited<ReturnType<typeof localRepairDrive>>|undefined
       for (const [index, plan] of plans.entries()) {
         const {image,key}=plan
         const jpeg=plan.jpeg
@@ -159,7 +162,14 @@ async function main() {
         if(damaged.has(key) || await pendingDrawing(key)) {
           await replaceCorruptDrawing({key,asset:plan.old.asset_id,pdfHash:item.pdf_hash,imageHash:jpeg.hash},{
             inspect:inspectDrawingObject,
-            remove:async target=>{connection.assert();overwriteStarted=true;await deleteCorruptDrawing(target)},
+            remove:async target=>{
+              try {
+                drive??=await localRepairDrive(target)
+                await deleteLocalCorruptDrawing(drive,target,()=>{connection.assert();overwriteStarted=true})
+              } catch(error) {
+                throw new Error(`损坏附图删除失败（本地磁盘 ${path.posix.basename(target)}）：${error instanceof Error?error.message:String(error)}`)
+              }
+            },
             uploadAndVerify,
           })
         } else await uploadAndVerify()

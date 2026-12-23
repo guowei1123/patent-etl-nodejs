@@ -6,7 +6,7 @@ const ossMock = vi.hoisted(() => ({
   list: vi.fn(),
   put: vi.fn(),
 }))
-const minioMock = vi.hoisted(() => ({ statObject: vi.fn(), setRequestOptions: vi.fn() }))
+const minioMock = vi.hoisted(() => ({ statObject: vi.fn(), setRequestOptions: vi.fn(),makeRequestAsync:vi.fn(),getBucketVersioning:vi.fn() }))
 vi.mock('minio', () => ({ Client: vi.fn(function () { return minioMock }) }))
 
 vi.mock('ali-oss', () => ({
@@ -71,6 +71,27 @@ describe('oss client patent images', () => {
 
     const { patentImageExists } = await import('../oss-client')
     await expect(patentImageExists('key.jpg')).resolves.toBe(false)
+  })
+
+  it('远程实例、多盘及版本桶不允许直接清理',async()=>{
+    const {localRepairDrive}=await import('../oss-client')
+    const {Readable}=await import('node:stream')
+    const key='patents/CN-PA-TXTS-10-B-20240830/118423454/FT_1.JPG'
+    const info=(roots:string[])=>Readable.from([JSON.stringify({deploymentID:'mock',servers:[{drives:roots.map(endpoint=>({endpoint}))}]})])
+    vi.stubEnv('OBJECT_STORAGE_TYPE','minio')
+    vi.stubEnv('MINIO_ENDPOINT','http://remote.invalid:9000')
+    vi.stubEnv('MINIO_ACCESS_KEY','test')
+    vi.stubEnv('MINIO_SECRET_KEY','test')
+    vi.stubEnv('MINIO_BUCKET_NAME','bucket')
+    try {
+      await expect(localRepairDrive(key)).rejects.toThrow('本机')
+      expect(minioMock.makeRequestAsync).not.toHaveBeenCalled()
+      vi.stubEnv('MINIO_ENDPOINT','http://localhost:9000')
+      minioMock.makeRequestAsync.mockResolvedValueOnce(info(['/disk1','/disk2'])).mockResolvedValueOnce(info(['/disk1']))
+      await expect(localRepairDrive(key)).rejects.toThrow('单盘')
+      minioMock.getBucketVersioning.mockResolvedValueOnce({Status:'Enabled'})
+      await expect(localRepairDrive(key)).rejects.toThrow('版本控制')
+    } finally {vi.unstubAllEnvs()}
   })
 
   it('bounds a stalled MinIO object check and aborts the request', async () => {

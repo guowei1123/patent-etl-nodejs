@@ -34,10 +34,4 @@ export async function readUploadedDrawing(key:string):Promise<Buffer> {
   }
 }
 
-export async function deleteCorruptDrawing(key:string) {
-  // Send DELETE once only. A later attempt must inspect the key again.
-  const res=await storage.repairMinioRequest(key,'DELETE')
-  await res.body?.cancel()
-  if(!res.ok) throw new Error(`损坏附图删除失败 HTTP ${res.status}，请核对 MinIO 对象`)
-}
 export const putPatentImage=(key:string,content:Buffer,contentType:string)=>storage.putPatentImage(key,content,contentType,options)

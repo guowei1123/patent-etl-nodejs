@@ -17,8 +17,10 @@ PDF_DIR = Path(os.environ.get('REPAIR_PDF_DIR') or ROOT / 'data/patent-image-rep
 SHEET = 'xl/worksheets/sheet1.xml'
 MARK = '说明书附图已更新'
 SMS_MARK = '重名正文图已清理'
+SMS_CORRUPT = '重名正文图损坏已跳过'
 NO_PDF = 'Google Patents 未提供 PDF 链接'
 UNVERIFIED_PDF = '未找到可验证的 PDF 链接'
+PDF_DOWNLOADED = 'PDF已下载'
 
 
 def iter_candidate_rows(source):
@@ -48,6 +50,7 @@ def iter_candidate_rows(source):
                 yield {'publication_number': number, 'batch': batch,
                        'image_names': [name.strip() for name in re.split(r'[,，、]', values.get('D', '')) if name.strip()],
                        'repair_status': values.get('E', '').strip(),
+                       **({'pdf_downloaded': True} if values.get('F', '').strip() == PDF_DOWNLOADED else {}),
                        'storage_note': values.get('G', '').strip(),
                        'sms_cleanup_status': values.get('H', '').strip()}
         row.clear()
@@ -67,7 +70,7 @@ def ensure_supported_cell(row, column, value, index):
 
 def rewrite_sheet(source, target, expected, notes=None, storage_notes=None, sms_marks=None):
     found = set()
-    wanted = (sms_marks or set()) | expected | (set(notes) if notes is not None else set()) | (set(storage_notes) if storage_notes is not None else set())
+    wanted = set(sms_marks or ()) | expected | (set(notes) if notes is not None else set()) | (set(storage_notes) if storage_notes is not None else set())
     wanted_numbers = {number for number, _ in wanted}
     count = 0
     header = False
@@ -153,12 +156,15 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None, sms_
                 batch = cell_text(row, 'B')
                 existing = cell_text(row, 'E')
                 if sms_marks and (number, batch) in sms_marks:
+                    sms_label = sms_marks[(number, batch)] if isinstance(sms_marks, dict) else SMS_MARK
+                    if sms_label not in (SMS_MARK, SMS_CORRUPT):
+                        raise ValueError('正文清理状态无效')
                     existing_sms = cell_text(row, 'H')
                     ensure_supported_cell(row, 'H', existing_sms, index)
-                    if existing_sms not in (None, SMS_MARK):
+                    if existing_sms not in (None, sms_label):
                         raise ValueError(f'第 {index} 行正文清理状态已有其他内容，未修改文件')
                     if existing_sms is None:
-                        row = insert_cell(row, 'H', f'<c r="H{index}" t="inlineStr"><is><t>{SMS_MARK}</t></is></c>'.encode())
+                        row = insert_cell(row, 'H', f'<c r="H{index}" t="inlineStr"><is><t>{sms_label}</t></is></c>'.encode())
                     found.add((number, batch))
                 if (number, batch) in expected:
                     if cell_text(row, 'G') == '对象存储中附图不存在':
@@ -172,11 +178,11 @@ def rewrite_sheet(source, target, expected, notes=None, storage_notes=None, sms_
                 if notes is not None and (number, batch) in notes:
                     existing_note = cell_text(row, 'F')
                     ensure_supported_cell(row, 'F', existing_note, index)
-                    if existing_note not in (None, NO_PDF, UNVERIFIED_PDF):
+                    if existing_note not in (None, NO_PDF, UNVERIFIED_PDF, PDF_DOWNLOADED):
                         raise ValueError(f'第 {index} 行备注列已有其他内容，未修改文件')
-                    if existing_note in (NO_PDF, UNVERIFIED_PDF):
+                    if existing_note is not None:
                         row = re.sub(rb'<c\s+r="F\d+"[^>]*>.*?</c>', b'', row, count=1, flags=re.S)
-                    if notes[(number, batch)] in (NO_PDF, UNVERIFIED_PDF):
+                    if notes[(number, batch)] in (NO_PDF, UNVERIFIED_PDF, PDF_DOWNLOADED):
                         row = insert_cell(row, 'F', f'<c r="F{index}" t="inlineStr"><is><t>{notes[(number, batch)]}</t></is></c>'.encode())
                     found.add((number, batch))
                 if storage_notes is not None and (number, batch) in storage_notes and (number, batch) not in expected:
@@ -280,19 +286,16 @@ def finalize(items, notes=None, storage_notes=None, sms_marks=None):
 
 def notes_from_report(report):
     latest = {}
-    previously_missing = set()
     with report.open(encoding='utf-8') as source:
         for line in source:
             record = json.loads(line)
             key = (record.get('publication_number'), record.get('batch'))
             if all(key):
                 latest[key] = record
-                if record.get('error_code') == 'no_pdf_link' or record.get('error') == 'Google Patents 页面未提供 PDF 下载链接，无法从该来源提取附图' or record.get('error') == f'Could not find a verified PDF download link for patent {key[0]}':
-                    previously_missing.add(key)
     notes = {}
     for key, record in latest.items():
-        if record.get('status') == 'ready' and key in previously_missing:
-            notes[key] = None
+        if record.get('status') in ('ready', 'pdf_ready') or record.get('pdf_verified'):
+            notes[key] = PDF_DOWNLOADED
             continue
         if record.get('status') != 'failed':
             continue
@@ -327,7 +330,7 @@ if __name__ == '__main__':
             if isinstance(data, dict):
                 notes = {(item['number'], item['batch']): item.get('note') for item in data.get('notes', [])}
                 storage = {(item['number'], item['batch']) for item in data.get('storage_notes', [])}
-                sms = {(item['number'], item['batch']) for item in data.get('sms_marks', [])}
+                sms = {(item['number'], item['batch']): item.get('note') or SMS_MARK for item in data.get('sms_marks', [])}
                 print(json.dumps(finalize(data.get('items', []), notes or None, storage or None, sms or None), ensure_ascii=False), flush=True)
             else:
                 print(json.dumps(finalize(data), ensure_ascii=False), flush=True)

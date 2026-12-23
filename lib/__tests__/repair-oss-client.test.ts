@@ -21,17 +21,15 @@ it('只有 MinIO 明确报告文件损坏才标记损坏，普通 500 和 503 �
     expect(storage.repairMinioRequest.mock.calls.every(([requestKey,method])=>requestKey===key && method==='HEAD')).toBe(true)
   } finally {vi.unstubAllEnvs()}
 })
-it('回读新图只用一次 GET，回读及删除的服务异常保留状态码',async()=>{
+it('回读新图只用一次 GET，服务异常保留状态码',async()=>{
   vi.stubEnv('OBJECT_STORAGE_TYPE','minio')
   const key='patents/batch/1234567/FT_1.JPG'
   try {
     storage.repairMinioRequest.mockResolvedValueOnce(new Response('new'))
       .mockResolvedValueOnce(new Response(null,{status:503}))
-      .mockResolvedValueOnce(new Response(null,{status:500}))
     await expect(repair.readUploadedDrawing(key)).resolves.toEqual(Buffer.from('new'))
     await expect(repair.readUploadedDrawing(key)).rejects.toThrow('HTTP 503')
-    await expect(repair.deleteCorruptDrawing(key)).rejects.toThrow('HTTP 500')
-    expect(storage.repairMinioRequest.mock.calls).toEqual([[key,'GET'],[key,'GET'],[key,'DELETE']])
+    expect(storage.repairMinioRequest.mock.calls).toEqual([[key,'GET'],[key,'GET']])
   } finally {vi.unstubAllEnvs()}
 })
 it('修复的检查、读取、写入和删除均使用数据库原路径',async()=>{

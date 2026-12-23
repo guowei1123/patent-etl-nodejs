@@ -14,7 +14,7 @@ import {
 } from './pdf/historical-pdf.ts'
 import type { putPatentImage } from '../../lib/oss-client.ts'
 import { publishImages } from './images.ts'
-import { applicationKey, applicationSql } from './identity.ts'
+import { applicationKey, applicationSql, documentNumbers } from './identity.ts'
 import { writeMetadataRelations } from './metadata-relations.ts'
 import { historicalClaims, historicalDescription, writeHistoricalClaims } from './structured-text.ts'
 export { applicationSql } from './identity.ts'
@@ -48,6 +48,11 @@ export async function setupHistorySchema(pool: pg.Pool) {
     )
     if (!result.rows[0]?.patent || !result.rows[0]?.asset)
       throw new Error('数据库尚未初始化，请先打开专利数据页面')
+    await client.query(`CREATE TABLE IF NOT EXISTS cnipa.history_pending_image (
+      publication text NOT NULL, job_id text NOT NULL, position integer NOT NULL,
+      asset_id uuid NOT NULL REFERENCES cnipa.image_asset(id) ON DELETE RESTRICT,
+      link jsonb NOT NULL, PRIMARY KEY(publication,position))`)
+    await client.query('CREATE INDEX IF NOT EXISTS history_pending_asset ON cnipa.history_pending_image(asset_id)')
     await client.query(`CREATE TABLE IF NOT EXISTS cnipa.history_import_source (
     patent_id UUID PRIMARY KEY REFERENCES cnipa.patent(id) ON DELETE CASCADE,
     job_id TEXT NOT NULL, announcement_batch TEXT, publication TEXT NOT NULL,
@@ -192,9 +197,10 @@ export async function publishRecord(
   let removed = 0
   try {
     await client.query(transaction ? 'SAVEPOINT image_record' : 'BEGIN')
-    const prior = await client.query<{ app_number: string | null }>(
+    const mapped = stage === 'images' && record.imageTargetId !== undefined
+    const prior = mapped ? { rows: [] } : await client.query<{ app_number: string | null }>(
       `SELECT app_number FROM cnipa.patent WHERE doc_number=ANY($1::text[]) AND kind=$2 AND COALESCE(pub_country,'CN')='CN'`,
-      [[digits, `CN${digits}`, record.publication], record.kind],
+      [documentNumbers(record.publication), record.kind],
     )
     const application =
       optionalApplication(record.application) ||
@@ -208,7 +214,7 @@ export async function publishRecord(
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
       `publication:${record.publication}`,
     ])
-    const old = await client.query<{
+    const old = mapped && !record.imageTargetId ? { rows: [], rowCount: 0 } : await client.query<{
       id: string
       fingerprint: string | null
       app_number?: string | null
@@ -221,8 +227,8 @@ export async function publishRecord(
       LEFT JOIN cnipa.history_import_source s ON s.patent_id=p.id
       LEFT JOIN cnipa.history_import_part part ON part.patent_id=p.id AND part.part=$3
       LEFT JOIN sync_batches b ON b.batch_code=p.batch_id
-      WHERE p.doc_number=ANY($1::text[]) AND p.kind=$2 AND COALESCE(p.pub_country,'CN')='CN' FOR UPDATE OF p`,
-      [[digits, `CN${digits}`, record.publication], record.kind, stage],
+      WHERE ${mapped ? 'p.id=$4 AND ' : ''}p.doc_number=ANY($1::text[]) AND p.kind=$2 AND COALESCE(p.pub_country,'CN')='CN' FOR UPDATE OF p`,
+      [documentNumbers(record.publication), record.kind, stage, ...(mapped ? [record.imageTargetId] : [])],
     )
     if ((old.rowCount || 0) > 1) throw new Error('数据库存在冲突的文献记录')
     const existing = old.rows[0]
@@ -273,7 +279,7 @@ export async function publishRecord(
     record.metadataPending =
       !application || !effectiveDate || !(record.title || existing?.title)
     if (
-      record.kind.startsWith('A') &&
+      stage !== 'images' && record.kind.startsWith('A') &&
       application &&
       !existing &&
       config.cleanupApplications
@@ -286,6 +292,15 @@ export async function publishRecord(
         await commit()
         return { skipped: true, removed: 0 }
       }
+    }
+    if (stage === 'images' && !existing) {
+      if (manifest) {
+        await publishImages(client, null, batch || 'PENDING', manifest, contents, upload, jobId)
+        record.pendingMapping = true
+        record.reasons.push('本库未找到专利主表记录，图片已暂存待关联')
+      } else record.reasons.push('本库未找到专利，跳过无附图标记')
+      await commit()
+      return { skipped: !manifest, removed: 0 }
     }
     if (old.rows[0]?.fingerprint === fingerprint) {
       await commit()

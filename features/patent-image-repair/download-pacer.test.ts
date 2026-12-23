@@ -51,22 +51,35 @@ describe('Google 下载调度',()=>{
     expect(pacer.stats.intervalSeconds).toBe(5)
   })
 
-  it('逐级退避，尊重更长的 Retry-After，恢复成功后重置',async()=>{
+  it('连续 429 均在一分钟后重试，尊重更长的 Retry-After',async()=>{
     vi.useFakeTimers()
     try {
       const pacer=new DownloadPacer(5)
-      for(const minutes of [5,10,20,30,30]) {
+      for(let i=0;i<5;i++) {
         const {until}=pacer.limit('CN1234567B')
-        expect(until-Date.now()).toBe(minutes*60000)
+        expect(until-Date.now()).toBe(60000)
         const wait=pacer.wait(()=>false)
-        await vi.advanceTimersByTimeAsync(minutes*60000)
+        await vi.advanceTimersByTimeAsync(60000)
         expect(await wait).toBe(true)
       }
       pacer.finish(true)
       expect(pacer.limit('CN1234567B',3600).until-Date.now()).toBe(3600000)
       pacer.finish(true)
-      expect(pacer.limit('CN1234567B').until-Date.now()).toBe(300000)
+      expect(pacer.limit('CN1234567B',10).until-Date.now()).toBe(60000)
     } finally {vi.useRealTimers()}
+  })
+
+  it('重启后把旧版 30 分钟等待换算为 1 分钟，保留服务器指定的等待期限',()=>{
+    const pacer=new DownloadPacer(5)
+    const startedAt=Date.now()-20000
+    const old={until:startedAt+1800000,strikes:4,intervalSeconds:25}
+    pacer.restore(old)
+    expect(pacer.stats.cooldownUntil).toBe(startedAt+60000)
+    pacer.restore(old,300)
+    expect(pacer.stats.cooldownUntil).toBe(startedAt+300000)
+    const current=pacer.limit('CN1234567B',400)
+    pacer.restore(current)
+    expect(pacer.stats.cooldownUntil).toBe(current.until)
   })
 
   it('公开号含有 429 不会误触限流',()=>{
