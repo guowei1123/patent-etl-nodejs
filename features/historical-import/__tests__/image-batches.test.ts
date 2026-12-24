@@ -23,6 +23,23 @@ function database() {
 const noop = async () => {}
 const success = { skipped: false, removed: 0 }
 
+it('缓存提前达到容量时先提交进度，再向上游请求下一批', async () => {
+  const sizes: number[] = []
+  async function* source() {
+    yield row
+    yield { ...row, _cacheEnd: true }
+    expect(sizes).toEqual([2])
+    yield { ...row, _cacheEnd: true }
+  }
+  for await (const item of metadataBatches(source(), async (rows) => {
+    sizes.push(rows.length)
+    return rows.map(record => ({ record }))
+  }, imageBatchSize, record => !!record._cacheEnd)) {
+    expect(item.record.status).toBe('ready')
+  }
+  expect(sizes).toEqual([2, 1])
+})
+
 it('501 件按 500 + 1 提交，提交前不报告成果', async () => {
   const { pool, queries, client } = database()
   async function* source() {

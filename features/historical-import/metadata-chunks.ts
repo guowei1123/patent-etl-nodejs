@@ -75,11 +75,12 @@ export async function* metadataBatches(
   records: AsyncIterable<ImportRecord>,
   publish: (records: ImportRecord[]) => AsyncIterable<MetadataOutcome> | Promise<MetadataOutcome[]>,
   size = 500,
+  endBatch?: (record: ImportRecord) => boolean,
 ) {
   let pending: ImportRecord[] = []
   for await (const record of records) {
     pending.push(record)
-    if (pending.length >= size) {
+    if (pending.length >= size || endBatch?.(record)) {
       yield* await publish(pending)
       pending = []
     }

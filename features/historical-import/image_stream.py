@@ -9,6 +9,7 @@ from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from image_cache import cache_directory, staged_batches, acknowledge
 
 spec = importlib.util.spec_from_file_location('history_pdf', Path(__file__).parent / 'pdf/extract-patent-pdf.py')
 pdf = importlib.util.module_from_spec(spec)
@@ -75,6 +76,8 @@ def extract(record, entry, output, ocr, before):
         reader = pdf.TextReader(ocr)
         reader.fast_drawing = reader.reuse_caption_ocr = True
     origin, name, content = entry
+    if isinstance(content, Path):
+        content = content.read_bytes()
     args = SimpleNamespace(output=str(output / 'images' / record['publication']),
                            dpi=220, batch='HISTORY', pages=None, max_pages=500,
                            before_year=9999, figures=True, save_pdf=False,
@@ -122,16 +125,22 @@ def stream(output, offset, workers):
                     yield json.loads(line)
     targets = {r['publication'] for r in remaining() if r['_extract']}
     entries = pdf.prepared_pdf_entries(source, 9999, 100 * 1024**2, None, targets)
-    pending = deque()
-    def take():
-        item = pending.popleft()
-        return item if isinstance(item, dict) else item.result()
-    with contextlib.closing(entries), ProcessPoolExecutor(max_workers=workers) as pool:
+    def pairs():
         for record in remaining():
+            entry = None
             if record.pop('_extract'):
                 entry = next(entries, None)
                 if not entry or pdf.patent_number(entry[1]) != record['publication']:
                     raise ValueError('PDF 文件顺序或公开号变化，请重新创建附图任务')
+            yield record, entry
+
+    def process(batch):
+        pending = deque()
+        def take():
+            item = pending.popleft()
+            return item if isinstance(item, dict) else item.result()
+        for record, entry in batch:
+            if entry:
                 pending.append(pool.submit(extract, record, entry, output, config['ocr'], config.get('beforeDate')))
             else:
                 pending.append(record)
@@ -140,6 +149,23 @@ def stream(output, offset, workers):
         while pending:
             yield take()
 
+    with contextlib.closing(entries), ProcessPoolExecutor(max_workers=workers) as pool:
+        folder = cache_directory(source, output, info['fingerprint']) if '--cache-protocol' in sys.argv else None
+        if not folder:
+            yield from process(pairs())
+            return
+        limit = int(os.getenv('HISTORY_IMAGE_CACHE_MB', '5120')) * 1024**2
+        if limit < 100 * 1024**2:
+            raise ValueError('缓存上限不能低于 100 MiB')
+        yield {'cacheStart': True}
+        with contextlib.closing(staged_batches(pairs(), folder, limit, 500)) as batches:
+            for batch in batches:
+                for i, record in enumerate(process(batch), 1):
+                    if i == len(batch):
+                        record['_cacheEnd'] = True
+                    yield record
+                acknowledge(batch, sys.stdin.readline())
+
 
 if __name__ == '__main__':
     sys.stdout.reconfigure(encoding='utf-8')
@@ -147,6 +173,9 @@ if __name__ == '__main__':
         count = max(1, min(4, int(os.getenv('HISTORY_IMAGE_WORKERS', '4'))))
         for row in stream(Path(sys.argv[1]), int(sys.argv[2]), count):
             print(json.dumps(row, ensure_ascii=False), flush=True)
+    except OSError as exc:
+        print(json.dumps({'error': 'space' if exc.errno == 28 else 'io'}), flush=True)
+        sys.exit(1)
     except ValueError as exc:
         print(json.dumps({'error': str(exc)}), flush=True)
         sys.exit(1)

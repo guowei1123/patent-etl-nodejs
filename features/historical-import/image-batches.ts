@@ -15,6 +15,7 @@ export async function* extractedImages(
   offset: number,
   total: number,
   update: (message: string) => Promise<void>,
+  committed: Set<string>,
 ): AsyncGenerator<ImportRecord> {
   const child = spawn(
     python,
@@ -22,11 +23,12 @@ export async function* extractedImages(
       path.resolve('features/historical-import/image_stream.py'),
       directory,
       String(offset),
+      '--cache-protocol',
     ],
     {
       windowsHide: true,
       env: { ...process.env, PYTHONUTF8: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     },
   )
   const closed = new Promise<number | null>((resolve) => {
@@ -34,6 +36,7 @@ export async function* extractedImages(
     child.once('close', resolve)
   })
   child.stderr.resume()
+  child.stdin.on('error', () => stopPreparation(child))
   child.stdout.setEncoding('utf8')
   let count = offset
   let last = 0
@@ -45,6 +48,14 @@ export async function* extractedImages(
       child.stdout as AsyncIterable<string>,
     )) {
       await checkCancellation(directory)
+      if (record.cacheStart) {
+        await update('正在向固态硬盘分批缓存 PDF，提取时将预读下一批…')
+        continue
+      }
+      if (record.error === 'space')
+        throw new Error('附图缓存空间不足，请释放空间或切换直读后继续')
+      if (record.error === 'io')
+        throw new Error('附图读写失败，请检查来源、缓存目录和磁盘权限')
       if (record.error || !record.publication || ++count > total)
         throw new Error('PDF 来源已变化或提取结果异常，请检查来源并新建任务')
       if (count === total || count % 10 === 0 || Date.now() - last > 2000) {
@@ -54,6 +65,11 @@ export async function* extractedImages(
         last = Date.now()
       }
       yield record
+      // The consumer flushes the transaction and progress before requesting the next row.
+      if (record._cacheEnd) {
+        child.stdin.write(JSON.stringify([...committed]) + '\n')
+        committed.clear()
+      }
     }
     const code = await closed
     await checkCancellation(directory)

@@ -110,6 +110,7 @@ export interface ImportRecord {
   raw: Record<string, unknown>
   source: string
   pdfManifest?: string
+  _cacheEnd?: boolean
   metadataPending?: boolean
   pendingMapping?: boolean
   imageTargetId?: string | null

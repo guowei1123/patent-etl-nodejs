@@ -291,7 +291,8 @@ try {
     }
     phase = '分批提取并导入附图'
     await update(`正在核对 PDF 来源，已处理 ${job.processed} 件…`)
-    const source = extractedImages(pythonPath(), directory, resumeFrom, job.candidateTotal!, update)
+    const committed = new Set<string>()
+    const source = extractedImages(pythonPath(), directory, resumeFrom, job.candidateTotal!, update, committed)
     yield* metadataBatches(source, async (rows) => {
       const outcomes = await publishImageBatch(
         pool, rows,
@@ -301,8 +302,12 @@ try {
         () => checkCancellation(directory),
         (n) => update(`正在上传附图并入库，本批 ${n}/${rows.length}，已提交处理进度 ${job.processed} 件`),
       )
+      if (rows.at(-1)?._cacheEnd) {
+        for (const { record, result } of outcomes)
+          if (result && !result.skipped) committed.add(record.publication)
+      }
       return outcomes
-    }, imageBatchSize)
+    }, imageBatchSize, (record) => !!record._cacheEnd)
   }
   const outcomes = job.streamImages ? streamBatches() :
     job.mode === 'import' && job.config.stage === 'metadata'
@@ -374,7 +379,7 @@ try {
         await clearImageCache(directory, record.publication).catch(() => {
           console.warn('本批附图缓存清理失败', record.publication)
         })
-      if ((job.processed - resumeFrom) % imageBatchSize === 0 || job.processed === job.candidateTotal) {
+      if (record._cacheEnd || (job.processed - resumeFrom) % imageBatchSize === 0 || job.processed === job.candidateTotal) {
         await progressWriter.flush(true)
         await refreshBatches(true)
       }
@@ -427,6 +432,8 @@ try {
         '附图处理清单已变化，请重新创建任务',
         'PDF 来源已变化或提取结果异常，请检查来源并新建任务',
         '附图提取中断，请检查压缩包、可用内存及 OCR 依赖后继续',
+        '附图缓存空间不足，请释放空间或切换直读后继续',
+        '附图读写失败，请检查来源、缓存目录和磁盘权限',
       ].includes(error.message)
         ? error.message
         : `${phase}失败，请检查来源文件、任务目录和数据库连接。`
