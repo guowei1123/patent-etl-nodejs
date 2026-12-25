@@ -67,6 +67,18 @@ export async function cleanupIntermediates(
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
       errors.push('unpacked')
   }
+  if (status === 'completed' && !errors.length) {
+    try {
+      const root = await realpath(directory)
+      const index = await realpath(path.join(directory, 'image-index'))
+      if (path.relative(root, index) !== 'image-index')
+        throw new Error('附图索引路径异常')
+      await rm(index, { recursive: true, force: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+        errors.push('image-index')
+    }
+  }
   if (errors.length) throw new Error(`中间文件清理未完成：${errors.join('、')}`)
   await writeFile(
     marker,

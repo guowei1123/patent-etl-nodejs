@@ -46,13 +46,29 @@ def cache_directory(source, output, fingerprint):
     return folder
 
 
-def staged_batches(pairs, folder, limit, count, reserve=1024**3):
+def available_memory():
+    if os.name == 'nt':
+        import ctypes
+        status = (ctypes.c_ulonglong * 8)(64)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status[2]
+    elif hasattr(os, 'sysconf'):
+        try:
+            return os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+        except (ValueError, OSError):
+            pass
+    return None
+
+
+def staged_batches(pairs, folder, limit, count, reserve=1024**3, memory_limit=0, submit=None):
     """One reader prepares the next slot while workers consume the current slot."""
     carry = None
 
     def fill():
         nonlocal carry
         batch = []
+        jobs = []
+        memory = 0
         size = 0
         while len(batch) < count:
             pair = carry if carry is not None else next(pairs, None)
@@ -67,8 +83,6 @@ def staged_batches(pairs, folder, limit, count, reserve=1024**3):
                 if size + len(data) > limit:
                     carry = pair
                     break
-                if shutil.disk_usage(folder).free < reserve + len(data):
-                    raise OSError(28, '缓存空间不足')
                 # Never derive a filesystem path from an archive member name.
                 number = record['publication']
                 if not re.fullmatch(r'CN[0-9]{7,12}[ABCUSY][0-9]?', number):
@@ -77,15 +91,23 @@ def staged_batches(pairs, folder, limit, count, reserve=1024**3):
                 temp = path.with_suffix('.part')
                 if path.is_symlink() or temp.is_symlink():
                     raise ValueError('缓存文件路径异常')
-                if temp.exists():
-                    temp.unlink()
-                with temp.open('xb') as stream:
-                    stream.write(data)
-                temp.replace(path)
                 size += len(data)
-                entry = origin, name, path
+                if (memory + len(data) <= memory_limit and len(data) <= 2 * 1024**2
+                        and not path.exists() and (available_memory() or 0) >= 2 * 1024**3):
+                    memory += len(data)
+                else:
+                    if shutil.disk_usage(folder).free < reserve + len(data):
+                        raise OSError(28, '缓存空间不足')
+                    if temp.exists():
+                        temp.unlink()
+                    with temp.open('xb') as stream:
+                        stream.write(data)
+                    temp.replace(path)
+                    entry = origin, name, path
+            if submit:
+                jobs.append(submit(record, entry))
             batch.append((record, entry))
-        return batch
+        return (batch, jobs) if submit and batch else batch
 
     with ThreadPoolExecutor(max_workers=1) as reader:
         future = reader.submit(fill)

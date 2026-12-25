@@ -4,6 +4,7 @@ import type pg from 'pg'
 import type { putPatentImage } from '../../../lib/oss-client.ts'
 import {
   parsePublicationNumber,
+  figureContentType,
   readVerifiedImage,
   validateManifest,
   type PdfManifest,
@@ -78,17 +79,18 @@ export async function importPdfManifest(
       }
       const content = await readVerifiedImage(path.dirname(file), image)
       const key = `patents/${batch}/${manifest.patent_number}/${manifest.pdf_hash}/${image.file_name}`
-      await upload(key, content, 'image/png')
+      const contentType = figureContentType(image.file_name)
+      await upload(key, content, contentType)
       const asset = await client.query<{ id: string }>(
         `INSERT INTO cnipa.image_asset
-        (oss_key,content_hash,content_type,size,width,height) VALUES ($1,$2,'image/png',$3,$4,$5)
-        ON CONFLICT (oss_key) DO UPDATE SET content_hash=EXCLUDED.content_hash,size=EXCLUDED.size,width=EXCLUDED.width,height=EXCLUDED.height RETURNING id`,
-        [key, image.content_hash, content.length, image.width, image.height],
+        (oss_key,content_hash,content_type,size,width,height) VALUES ($1,$2,$6,$3,$4,$5)
+        ON CONFLICT (oss_key) DO UPDATE SET content_hash=EXCLUDED.content_hash,content_type=EXCLUDED.content_type,size=EXCLUDED.size,width=EXCLUDED.width,height=EXCLUDED.height RETURNING id`,
+        [key, image.content_hash, content.length, image.width, image.height, contentType],
       )
       const result = await client.query<{ id: string }>(
         `INSERT INTO cnipa.patent_image
         (patent_id,asset_id,file_name,oss_key,content_type,size,width,height,is_abstract,image_role,figure_label,source_section,sort_order)
-        VALUES ($1,$2,$3,$4,'image/png',$5,$6,$7,false,'drawing',$8,'PDF',$9) RETURNING id`,
+        VALUES ($1,$2,$3,$4,$10,$5,$6,$7,false,'drawing',$8,'PDF',$9) RETURNING id`,
         [
           patent.id,
           asset.rows[0].id,
@@ -99,6 +101,7 @@ export async function importPdfManifest(
           image.height,
           image.figure_label,
           order,
+          contentType,
         ],
       )
       await client.query(

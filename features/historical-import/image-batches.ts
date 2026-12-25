@@ -24,6 +24,7 @@ export async function* extractedImages(
       directory,
       String(offset),
       '--cache-protocol',
+      '--index-progress',
     ],
     {
       windowsHide: true,
@@ -48,8 +49,12 @@ export async function* extractedImages(
       child.stdout as AsyncIterable<string>,
     )) {
       await checkCancellation(directory)
+      if (typeof record.indexProgress === 'string') {
+        await update(record.indexProgress)
+        continue
+      }
       if (record.cacheStart) {
-        await update('正在向固态硬盘分批缓存 PDF，提取时将预读下一批…')
+        await update('正在分批缓存并提取 PDF，上传时将提前提取下一批…')
         continue
       }
       if (record.error === 'space')

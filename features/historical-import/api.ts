@@ -84,7 +84,7 @@ export async function historyGET(request: NextRequest) {
       if (preview.content)
         return new NextResponse(new Uint8Array(preview.content), {
           headers: {
-            'Content-Type': 'image/png',
+            'Content-Type': preview.contentType,
             'Cache-Control': 'private, no-store',
           },
         })

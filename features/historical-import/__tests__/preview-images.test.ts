@@ -8,6 +8,28 @@ vi.mock('../jobs', () => mocks)
 import { previewImages } from '../preview-images'
 
 describe('附图预览', () => {
+  it('正式导入样本按 JPEG 预览，拒绝扩展名与内容不符的图片', async () => {
+    const root = path.resolve('data/historical-import/validation/image-preview')
+    await mkdir(root, { recursive: true })
+    const image = sharp({ create: { width: 40, height: 40, channels: 3, background: 'white' } })
+    const file = '说明书-图1.jpg'
+    const manifest = path.join(root, 'jpg-manifest.json')
+    mocks.getJob.mockResolvedValue({ sample: [{ publication: 'CN1577321B', pdfManifest: manifest }] })
+    mocks.jobDirectory.mockReturnValue(root)
+    for (const jpeg of [true, false]) {
+      const content = await (jpeg ? image.jpeg({ quality: 95 }) : image.png()).toBuffer()
+      await writeFile(path.join(root, file), content)
+      await writeFile(manifest, JSON.stringify({
+        batch: 'HISTORY', version: 'pdf-figures-v2', jpeg_quality: 95, patent_number: 'CN1577321B',
+        pdf_hash: 'a'.repeat(64), source: 'fixture',
+        images: [{ file_name: file, page: 2, width: 40, height: 40, figure_label: '图1',
+          content_hash: createHash('sha256').update(content).digest('hex') }],
+      }))
+      const result = previewImages('job', 'CN1577321B', file)
+      if (jpeg) await expect(result).resolves.toEqual({ content, contentType: 'image/jpeg' })
+      else await expect(result).rejects.toThrow('文件格式不一致')
+    }
+  })
   it('预览显示两个用途和一个资源，并拒绝任意文件读取', async () => {
     const root = path.resolve('data/historical-import/validation/image-preview')
     await mkdir(root, { recursive: true })

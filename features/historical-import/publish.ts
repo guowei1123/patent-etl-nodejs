@@ -12,7 +12,7 @@ import {
   readVerifiedImage,
   type PdfManifest,
 } from './pdf/historical-pdf.ts'
-import type { putPatentImage } from '../../lib/oss-client.ts'
+import { getPatentImage, type putPatentImage } from '../../lib/oss-client.ts'
 import { publishImages } from './images.ts'
 import { applicationKey, applicationSql, documentNumbers } from './identity.ts'
 import { writeMetadataRelations } from './metadata-relations.ts'
@@ -135,6 +135,9 @@ export async function publishRecord(
     .replace(/[ABCUY]\d?$/, '')
   // Runtime output paths differ for every job; hash source content and PDF identity instead.
   let manifest: PdfManifest | undefined
+  const checkpoint = transaction && record.pdfManifest
+    ? { directory: path.dirname(record.pdfManifest), read: getPatentImage }
+    : undefined
   const contents: Buffer[] = []
   if (images && record.pdfManifest) {
     manifest = JSON.parse(await readFile(record.pdfManifest, 'utf8'))
@@ -146,10 +149,10 @@ export async function publishRecord(
         throw new Error('PDF 公告日期与基础信息不一致，请核对')
       record.date ||= manifest!.publication_date
     }
-    for (const image of manifest!.images)
-      contents.push(
-        await readVerifiedImage(path.dirname(record.pdfManifest), image),
-      )
+    const directory = path.dirname(record.pdfManifest)
+    for (let i = 0; i < manifest!.images.length; i += 8)
+      contents.push(...await Promise.all(manifest!.images.slice(i, i + 8)
+        .map((image) => readVerifiedImage(directory, image))))
   } else if (images && !config.noDrawingNumbers.includes(record.publication))
     throw new Error('缺少已确认的附图或无附图声明')
   const fingerprint = createHash('sha256')
@@ -297,7 +300,7 @@ export async function publishRecord(
     }
     if (stage === 'images' && !existing) {
       if (manifest) {
-        await publishImages(client, null, batch || 'PENDING', manifest, contents, upload, jobId)
+        await publishImages(client, null, batch || 'PENDING', manifest, contents, upload, jobId, checkpoint)
         record.pendingMapping = true
         record.reasons.push('本库未找到专利主表记录，图片已暂存待关联')
       } else record.reasons.push('本库未找到专利，跳过无附图标记')
@@ -403,6 +406,7 @@ export async function publishRecord(
         contents,
         upload,
         jobId,
+        checkpoint,
       )
     }
     await client.query(

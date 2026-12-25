@@ -13,12 +13,18 @@ describe('分批关联数据库', () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'image-map-'))
     const numbers = Array.from({length: 501}, (_, i) => `CN${1000000+i}B`)
     await writeFile(path.join(directory,'requested.jsonl'),numbers.map(n=>JSON.stringify(n)).join('\n'))
-    const query = vi.fn(async () => ({rows:[{publication:numbers[0],id:'local-id'}]}))
+    const query = vi.fn(async () => ({rows:[
+      {publication:numbers[0],id:'local-id',keepPng:true},
+      {publication:null,id:null,pendingPng:numbers[1]},
+    ]}))
     await snapshotRequested({query} as unknown as pg.Pool,directory,
-      configSchema.parse({stage:'images',columns:{},pdfPath:'month.zip'}))
+      configSchema.parse({stage:'images',columns:{},pdfPath:'month.zip'}), undefined, undefined, true)
     expect(query).toHaveBeenCalledTimes(1)
     const rows = (await readFile(path.join(directory,'database-records.jsonl'),'utf8')).trim().split('\n')
     expect(JSON.parse(rows[0]).imageTargetId).toBe('local-id')
+    expect(JSON.parse(rows[0]).keepPng).toBe(true)
+    expect(JSON.parse(rows[1])).toMatchObject({imageTargetId:null,keepPng:true})
+    expect(JSON.parse(rows[500]).keepPng).toBeUndefined()
     expect(JSON.parse(rows[500]).imageTargetId).toBeNull()
   })
   it('每 250 项关联数据库，未命中的公开号生成待补齐候选', async () => {

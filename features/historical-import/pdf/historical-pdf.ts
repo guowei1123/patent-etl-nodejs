@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises'
 
 export interface PdfManifest {
   version: string
+  jpeg_quality?: number
   publication_date?: string | null
   announcement_batch?: string | null
   date_source?: string | null
@@ -31,6 +32,12 @@ export function parsePublicationNumber(value: string) {
   return { number: match[1], kind: match[2] }
 }
 
+export function figureContentType(file: string) {
+  if (file.endsWith('.jpg')) return 'image/jpeg'
+  if (file.endsWith('.png')) return 'image/png'
+  throw new Error('附图格式无效，请重新提取')
+}
+
 export function validateManifest(value: PdfManifest, batch: string) {
   parsePublicationNumber(value.patent_number)
   if (
@@ -50,11 +57,15 @@ export function validateManifest(value: PdfManifest, batch: string) {
   )) throw new Error('PDF 公告日期无效')
   const pages = new Set<number>()
   const names = new Set<string>()
+  const jpeg = value.jpeg_quality !== undefined
+  if (jpeg && (value.jpeg_quality !== 95 || value.version !== 'pdf-figures-v2' || batch !== 'HISTORY'))
+    throw new Error('附图编码设置无效，请重新提取')
   for (const image of value.images) {
     if (
+      !image.file_name.endsWith(jpeg ? '.jpg' : '.png') ||
       !(new RegExp(
-        `^${value.patent_number}_(drawing|abstract|body_figure|table|formula)_\\d{3,}\\.png$`,
-      ).test(image.file_name) || /^(摘要|说明书)-[^<>:"/\\|?*\x00-\x1f]+\.png$/u.test(image.file_name)) ||
+        `^${value.patent_number}_(drawing|abstract|body_figure|table|formula)_\\d{3,}\\.(png|jpg)$`,
+      ).test(image.file_name) || /^(摘要|说明书)-[^<>:"/\\|?*\x00-\x1f]+\.(png|jpg)$/u.test(image.file_name)) ||
       !Number.isInteger(image.page) ||
       names.has(image.file_name) ||
       image.page < 1 ||
@@ -82,6 +93,9 @@ export async function readVerifiedImage(
   image: PdfManifest['images'][number],
 ) {
   const content = await readFile(path.join(directory, image.file_name))
+  const jpeg = content[0] === 0xff && content[1] === 0xd8 && content[2] === 0xff
+  if (jpeg !== (figureContentType(image.file_name) === 'image/jpeg'))
+    throw new Error('图片内容与文件格式不一致，请重新提取')
   if (
     createHash('sha256').update(content).digest('hex') !== image.content_hash
   ) {

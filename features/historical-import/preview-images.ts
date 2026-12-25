@@ -3,6 +3,7 @@ import { readFile, realpath } from 'node:fs/promises'
 import { getJob, jobDirectory } from './jobs'
 import {
   validateManifest,
+  figureContentType,
   readVerifiedImage,
   type PdfManifest,
 } from './pdf/historical-pdf'
@@ -30,6 +31,7 @@ export async function previewImages(
     if (!image) throw new Error('附图文件无效')
     return {
       content: await readVerifiedImage(path.dirname(manifestFile), image),
+      contentType: figureContentType(image.file_name),
     }
   }
   const contents = await Promise.all(

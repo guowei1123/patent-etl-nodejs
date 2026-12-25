@@ -346,7 +346,25 @@ def clean_drawing_image(page, rectangle, pix, reader, *, allow_reuse=True):
                   max(0,x-margin):min(pix.width,x+width+margin)]
 
 
+def encode_figure(pix, fast_png, jpeg_quality=None):
+    if jpeg_quality is None and not fast_png:
+        return pix.tobytes("png")
+    rgb = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+    red, green, blue = cv2.split(rgb)
+    # Only identical channels can be dropped without changing a single pixel.
+    pixels = red if np.array_equal(red, green) and np.array_equal(red, blue) else cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if jpeg_quality is not None:
+        ok, data = cv2.imencode('.jpg', pixels, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+    else:
+        ok, data = cv2.imencode('.png', pixels, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        raise ValueError('附图编码失败')
+    return data.tobytes()
+
+
 def extract_figures(doc, drawing_pages, directory, number, args, reader, headers=None, drawing_only=False):
+    jpeg_quality = getattr(args, 'jpeg_quality', None)
+    extension = '.jpg' if jpeg_quality is not None else '.png'
     images = []
     counters = dict.fromkeys(LABELS, 0)
     used_names = set()
@@ -362,11 +380,11 @@ def extract_figures(doc, drawing_pages, directory, number, args, reader, headers
         # Windows filenames must be flat, valid, and unique within one patent.
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', figure_name).rstrip(' .')
         stem = prefix + '-' + safe_name
-        filename = stem + '.png'
+        filename = stem + extension
         suffix = 1
         while filename in used_names:
             suffix += 1
-            filename = f'{stem}-第{page_index+1}页-{suffix}.png'
+            filename = f'{stem}-第{page_index+1}页-{suffix}{extension}'
         used_names.add(filename)
         started = time.perf_counter()
         pix = doc[page_index].get_pixmap(dpi=args.dpi, clip=rectangle, colorspace=pymupdf.csRGB, alpha=False)
@@ -379,15 +397,16 @@ def extract_figures(doc, drawing_pages, directory, number, args, reader, headers
             measured('clean_ms', started)
             height, width = clean.shape[:2]
             started = time.perf_counter()
-            success, encoded = cv2.imencode('.png', cv2.cvtColor(clean, cv2.COLOR_RGB2BGR) if clean.ndim == 3 else clean)
+            options = [] if jpeg_quality is None else [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
+            success, encoded = cv2.imencode(extension, cv2.cvtColor(clean, cv2.COLOR_RGB2BGR) if clean.ndim == 3 else clean, options)
             if not success:
                 raise ValueError('附图保存失败')
             content = encoded.tobytes()
             target.write_bytes(content)
         else:
             started = time.perf_counter()
-            pix.save(target)
-            content = target.read_bytes()
+            content = encode_figure(pix, getattr(args, 'fast_png', False), jpeg_quality)
+            target.write_bytes(content)
         measured('save_ms', started)
         images.append(dict(file_name=filename,page=page_index+1,width=width,height=height,
                            content_hash=hashlib.sha256(content).hexdigest(),image_role=role,

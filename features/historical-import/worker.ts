@@ -229,6 +229,7 @@ try {
           job.preparationProgress = { phase: 'match', completed: checked, total: requestedTotal }
           await saveJob(job)
         } : undefined,
+        !!job.streamImages && job.mode === 'import',
       )
     }
     const previewSource =
@@ -327,6 +328,7 @@ try {
           ),
         )
       : ordinary()
+  const cleanupAfterFlush: string[] = []
   for await (const {
     record,
     result: bulkResult,
@@ -376,11 +378,15 @@ try {
     })
     if (job.streamImages) {
       if (job.processed > 30 && bulkResult && record.pdfManifest)
-        await clearImageCache(directory, record.publication).catch(() => {
-          console.warn('本批附图缓存清理失败', record.publication)
-        })
+        cleanupAfterFlush.push(record.publication)
       if (record._cacheEnd || (job.processed - resumeFrom) % imageBatchSize === 0 || job.processed === job.candidateTotal) {
         await progressWriter.flush(true)
+        while (cleanupAfterFlush.length) {
+          await Promise.all(cleanupAfterFlush.splice(0, 8).map((publication) =>
+            clearImageCache(directory, publication).catch(() => {
+              console.warn('本批附图缓存清理失败', publication)
+            })))
+        }
         await refreshBatches(true)
       }
     } else {

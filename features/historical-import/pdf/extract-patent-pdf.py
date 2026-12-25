@@ -70,6 +70,23 @@ def pdf_names(source, before_year):
                         yield str(path), entry.name
 
 
+def selected_tar_entries(archive, path, targets, max_bytes):
+    for member in archive:
+        name = member.name
+        if not member.isfile() or not name.lower().endswith('.pdf') or patent_number(name) not in targets:
+            continue
+        safe = PurePosixPath(name.replace('\\', '/'))
+        if safe.is_absolute() or '..' in safe.parts or ':' in name:
+            raise ValueError('压缩包成员路径不安全')
+        data = None
+        if member.size <= max_bytes:
+            with archive.extractfile(member) as stream:
+                data = stream.read(max_bytes + 1)
+            if len(data) != member.size:
+                raise ValueError('压缩包 PDF 长度异常')
+        yield f'{path}::{name}', name, data
+
+
 def prepared_pdf_entries(source, before_year, max_bytes, unpacked, targets):
     """Extract selected PDFs to a controlled staging folder before parsing, never extractall."""
     if unpacked is not None:
@@ -165,7 +182,7 @@ class TextReader:
     def ensure_engine(self):
         if self.engine is None:
             from rapidocr import RapidOCR
-            self.engine = RapidOCR(params={"EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            self.engine = RapidOCR(params={"EngineConfig.onnxruntime.intra_op_num_threads": getattr(self, 'ocr_threads', 2),
                                            "EngineConfig.onnxruntime.inter_op_num_threads": 1})
         return self.engine
 
@@ -212,7 +229,16 @@ def extract(content, name, source, args, reader):
     with pymupdf.open(stream=content, filetype="pdf") as doc:
         if doc.needs_pass or len(doc) > args.max_pages:
             raise ValueError("PDF 加密或超过页数限制")
-        first = reader.read(doc[0]) if not args.pages else doc[0].get_text()
+        # The 300 DPI retry uses the same source PDF and the same text/OCR resolution.
+        text_cache = getattr(args, 'text_cache', None)
+        def read_text(page, header=False):
+            if text_cache is None:
+                return reader.read(page, header=True) if header else reader.read(page)
+            key = (digest, page.number, header)
+            if key not in text_cache:
+                text_cache[key] = reader.read(page, header=header)
+            return text_cache[key]
+        first = read_text(doc[0]) if not args.pages else doc[0].get_text()
         number = publication_number_on_page(doc[0], first)
         file_number = patent_number(Path(name).name)
         if number and file_number and number != file_number:
@@ -244,10 +270,13 @@ def extract(content, name, source, args, reader):
                     not figure_mode
                     or (
                         cached.get("figure_revision") == 10
+                        and cached.get("jpeg_quality") == getattr(args, 'jpeg_quality', None)
                         and cached.get("include_body_figures", True) == include_body_figures
                     )
                 )
-                and cached.get("dpi") == args.dpi
+                and (cached.get("dpi") == args.dpi or (
+                    getattr(args, 'reuse_retry', False) and args.dpi == 220 and cached.get("dpi") == 300
+                ))
                 and cached.get("pages_override") == args.pages
                 and all((directory / image["file_name"]).exists() for image in cached["images"])
             ):
@@ -261,7 +290,7 @@ def extract(content, name, source, args, reader):
             pages = []
             header_started = time.perf_counter()
             for i, page in enumerate(doc):
-                headers[i] = reader.read(page, header=True)
+                headers[i] = read_text(page, header=True)
                 if drawing_header(headers[i]):
                     pages.append(i)
                 if (i + 1) % 10 == 0:
@@ -298,6 +327,10 @@ def extract(content, name, source, args, reader):
         if getattr(args,'figures',False):
             result["figure_revision"] = 10
             result["include_body_figures"] = include_body_figures
+            if getattr(args, 'jpeg_quality', None) is not None:
+                result["jpeg_quality"] = args.jpeg_quality
+            elif getattr(args, 'fast_png', False):
+                result["png_encoding"] = "adaptive-v1"
         temporary = manifest.with_suffix(".json.part")
         temporary.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(manifest)

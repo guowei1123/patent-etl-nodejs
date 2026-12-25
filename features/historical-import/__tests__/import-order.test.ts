@@ -80,7 +80,7 @@ function database() {
   const parts = new Map<string, string>()
   const batches = new Set<string>()
   const links: unknown[][] = []
-  let asset: { id: string; oss_key: string } | undefined
+  let asset: { id: string; oss_key: string; content_hash: string } | undefined
   let inserts = 0
   const query = vi.fn(async (sql: string, values: unknown[] = []) => {
     let rows: unknown[] = []
@@ -139,15 +139,15 @@ function database() {
           ),
         },
       ]
-    else if (sql.startsWith('SELECT id,oss_key FROM cnipa.image_asset'))
+    else if (sql.startsWith('SELECT a.id,a.oss_key'))
       rows = asset ? [asset] : []
     else if (sql.startsWith('INSERT INTO cnipa.image_asset')) {
-      asset = { id: 'shared-asset', oss_key: values[0] as string }
-      rows = [{ id: asset.id }]
+      asset = { ...JSON.parse(String(values[0]))[0], id: 'shared-asset' }
+      rows = [asset]
     } else if (sql.startsWith('DELETE FROM cnipa.patent_image'))
       links.length = 0
     else if (sql.startsWith('INSERT INTO cnipa.patent_image'))
-      links.push(values)
+      for (const row of JSON.parse(String(values[1]))) links.push([values[0], row.asset_id])
     return { rows, rowCount: rows.length }
   })
   const release = vi.fn()
@@ -189,7 +189,9 @@ describe('三类数据任意顺序补齐', () => {
       expect(db.inserts).toBe(0)
       expect(db.links).toHaveLength(0)
       expect(db.query.mock.calls.some(([sql])=>sql.includes('FROM cnipa.patent '))).toBe(false)
-      expect(db.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO cnipa.history_pending_image'))).toHaveLength(2)
+      const pending = db.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO cnipa.history_pending_image'))
+      expect(pending).toHaveLength(1)
+      expect(JSON.parse(String(pending[0][1]?.[2]))).toHaveLength(2)
       expect(upload).toHaveBeenCalledTimes(1)
       return
     }
